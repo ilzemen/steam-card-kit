@@ -1,0 +1,12 @@
+{
+  "username": "name_account",
+  "apiKey": "A55C10DE2B3**********25CEBCECE4CD",
+  "telegramToken": "6489483656:AAF3b_6gikW7kblbL*********cWMZpao",
+  "telegramChatId": "58*****5",
+  "partnerCacheHours": 24,
+  "partnerCooldownHours": 6,
+  "freshPerRun": 1,
+  "tradeAllowNeutral": false,
+  "tradePartners": ["76561198125946427", "76561198813880306", "76561198123781867", "76561199171458173"]
+}
+
