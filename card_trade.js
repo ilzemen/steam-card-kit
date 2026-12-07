@@ -2,33 +2,23 @@
 'use strict';
 
 // card_trade.js — обмен дублирующихся карточек Steam с ботами-партнёрами
-// (1:1 same-set: отдаю дубль, получаю карту того же набора, которой у меня
-// нет; количество карт с обеих сторон всегда одинаково). Версия 9.2.
+// (1:1 same-set: отдаю дубль, получаю карту того же набора; количество
+// карт с обеих сторон всегда одинаково). Версия 9.3.
 //
-// Главное отличие от 9.1:
-//   После HTTP 429 скрипт прекращает ВСЕ некэшированные загрузки инвентарей
-//   до следующего запуска. Ранее бюджет freshPerRun возвращался и следующий
-//   партнёр сразу запрашивался, что при IP-лимите лишь усиливало 429.
-//
-// Также добавлен глобальный отступ после 429: data/http_429_until.json.
-// До указанного времени скрипт не обращается к инвентарям партнёров.
-//
-// Как работает:
-//   1. Вход по сохранённому refresh token.
-//   2. Пауза после старта сессии, затем загрузка своего инвентаря
-//      карточек (appid 753, контекст 6) и инвентарей партнёров из
-//      config.json ("tradePartners") — из кэша или анонимно с сообщества.
-//   3. Партиция same-set с приоритетом почти полных комплектов: свои
-//      дубли -> карты, которых у вас нет, из дублей партнёра.
-//   4. Offer каждому партнёру (не более одного за прогон), подтверждение —
-//      автоматически (identitySecret) либо вручную по Telegram-уведомлению.
-//   5. Исходы offer подхватываются следующими прогонами через pollData.
-//
-// Требования: мобильный аутентификатор, открытые профиль и инвентарь,
-// партнёры — друзья аккаунта, в config.json:
-//   "tradePartners": ["7656119XXXXXXXXXX", ...].
+// Отличия от 9.2:
+//   1. Анонимные запросы инвентаря идут с заголовками curl: Steam отвечал
+//      429 на «браузерные» заголовки Node, а на User-Agent curl/Accept */* — 200.
+//   2. Теги партнёров читаются из localized_tag_name; категории тегов
+//      сравниваются без учёта регистра («Game» / «game»).
+//   3. Названия состояний offer — через ETradeOfferState (getStateName
+//      в библиотеке отсутствует).
+//   4. Telegram-уведомление при каждом отправленном offer.
+//   5. Нейтральные обмены не берут карту, которой у вас уже 2 и больше.
+//   6. Диагностика партиции в логе.
+//   7. После двойного 429: повтор через 10 мин, глобальная пауза 60 мин.
 //
 // Запуск: node card_trade.js
+// Замок от параллельного запуска: data/card_trade.lock.
 
 const fs = require('fs');
 const path = require('path');
@@ -46,17 +36,15 @@ const CACHE_DIR = path.join(DATA, 'partner_cache');
 const COOLDOWN_FILE = path.join(DATA, 'partner_cooldown.json');
 const GLOBAL_429_FILE = path.join(DATA, 'http_429_until.json');
 
-const APPID = 753;   // Steam Community items
-const CONTEXT = 6;   // инвентарь сообщества
+const APPID = 753;
+const CONTEXT = 6;
 
-const MAX_FRESH_PER_RUN = 1;      // некэшированных загрузок за прогон
-const MAX_ITEMS_PER_OFFER = 200;  // карт в одном offer
-const OFFER_PAUSE_MS = 4000;      // пауза между offer
-const PARTNER_PAUSE_MS = 10000;   // пауза между партнёрами
-const OFFER_SETTLE_MS = 8000;     // ожидание после веб-сессии
-const START_PAUSE_MS = 90000;     // пауза после старта сессии
-const FOUR29_RETRY_MS = 30 * 60 * 1000; // повтор после первого 429
-const GLOBAL_429_PAUSE_MS = 3 * 60 * 60 * 1000; // глобальная пауза после 429
+const MAX_ITEMS_PER_OFFER = 200;
+const PARTNER_PAUSE_MS = 10000;
+const OFFER_SETTLE_MS = 8000;
+const START_PAUSE_MS = 90000;
+const FOUR29_RETRY_MS = 10 * 60 * 1000;
+const GLOBAL_429_PAUSE_MS = 60 * 60 * 1000;
 const WEB_SESSION_TIMEOUT_MS = 30000;
 const REFRESH_SESSION_TIMEOUT_MS = 20000;
 const LOCK_FRESH_MS = 30 * 60 * 1000;
@@ -64,7 +52,8 @@ const PENDING_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 
 const ACTIVE_FILTER =
     (TradeOfferManager.EOfferFilter &&
-        (TradeOfferManager.EOfferFilter.Active ||
+        (TradeOfferManager.EOfferFilter.ActiveOnly ||
+            TradeOfferManager.EOfferFilter.Active ||
             TradeOfferManager.EOfferFilter.ACTIVE)) || 1;
 
 let config = {};
@@ -87,6 +76,7 @@ const PARTNER_CACHE_TTL_MS =
 const PARTNER_COOLDOWN_MS =
     Math.max(1, Number(config.partnerCooldownHours) || 6) * 3600 * 1000;
 
+// Замок от параллельного запуска.
 const LOCK = path.join(DATA, 'card_trade.lock');
 
 if (fs.existsSync(LOCK)) {
@@ -141,6 +131,12 @@ const hhmm = () => {
 
 const log = msg => console.log(`[${hhmm()}] ${msg}`);
 
+// Название состояния offer.
+const stateName = s =>
+    (TradeOfferManager.ETradeOfferState &&
+        TradeOfferManager.ETradeOfferState[s]) || String(s);
+
+// Уведомление в Telegram (если заданы telegramToken и telegramChatId).
 const notify = async text => {
     if (!config.telegramToken || !config.telegramChatId) return;
 
@@ -176,6 +172,8 @@ const manager = new TradeOfferManager({
     identitySecret: config.identitySecret || undefined
 });
 
+// Восстанавливаем poll-данные: без них все прежние offer при старте
+// помечались бы как «неизвестные отправленные».
 try {
     if (fs.existsSync(POLL_FILE)) {
         manager.pollData = JSON.parse(fs.readFileSync(POLL_FILE, 'utf8'));
@@ -185,9 +183,7 @@ try {
 manager.on('pollData', p => writeJSON(POLL_FILE, p));
 
 manager.on('sentOfferChanged', (offer, oldState) => {
-    log(`Offer #${offer.id}: ` +
-        `${TradeOfferManager.getStateName(oldState)} -> ` +
-        `${TradeOfferManager.getStateName(offer.state)}.`);
+    log(`Offer #${offer.id}: ${stateName(oldState)} -> ${stateName(offer.state)}.`);
 
     const s = offer.state;
 
@@ -211,7 +207,7 @@ manager.on('sentOfferChanged', (offer, oldState) => {
 
 manager.on('receivedOfferChanged', offer => {
     log(`Входящий offer #${offer.id} от ${offer.partner} — ` +
-        `${TradeOfferManager.getStateName(offer.state)}. ` +
+        `${stateName(offer.state)}. ` +
         `(Автопринятие не включено: сначала посмотрите его в Steam.)`);
 });
 
@@ -314,6 +310,7 @@ const waitForWebSession = () => new Promise((resolve, reject) => {
     }, 500);
 });
 
+// Принудительное обновление веб-сессии: ждём НОВОЕ событие webSession.
 const refreshWebSession = () => new Promise((resolve, reject) => {
     const before = webSessionCount;
 
@@ -335,17 +332,21 @@ const refreshWebSession = () => new Promise((resolve, reject) => {
     user.webLogOn();
 });
 
+// --- Разбор предметов -----------------------------------------------------
+
+const catIs = (t, cat) =>
+    String((t && t.category) || '').toLowerCase() === cat;
+
+const tagName = t =>
+    String((t && (t.name || t.localized_tag_name)) || '');
+
 const isCard = item => (item.tags || []).some(t =>
-    String(t.category || '').toLowerCase() === 'item_class' &&
-    /trading card/i.test(String(t.name || '')));
+    catIs(t, 'item_class') && /trading card/i.test(tagName(t)));
 
 const cardGame = item => {
-    const t = (item.tags || []).find(x =>
-        String(x.category || '').toLowerCase() === 'game');
+    const t = (item.tags || []).find(x => catIs(x, 'game'));
 
-    if (t && (t.name || t.localized_tag_name)) {
-        return String(t.name || t.localized_tag_name);
-    }
+    if (t && tagName(t)) return tagName(t);
 
     const m = String(item.market_hash_name || '')
         .match(/^(.*\S)\s+-\s+(?:Foil\s+)?Trading Card$/);
@@ -353,6 +354,7 @@ const cardGame = item => {
     return m ? m[1] : String(item.market_hash_name || '');
 };
 
+// Индекс инвентаря: игра -> (market_hash_name -> массив предметов).
 const buildIndex = inv => {
     const byGame = new Map();
 
@@ -372,6 +374,26 @@ const buildIndex = inv => {
 
     return byGame;
 };
+
+const inventoryStats = byGame => {
+    let cards = 0;
+    let dupes = 0;
+    let gamesWithDupes = 0;
+
+    for (const [, gameCards] of byGame) {
+        for (const [, arr] of gameCards) {
+            cards += arr.length;
+
+            if (arr.length > 1) dupes += arr.length - 1;
+        }
+
+        if ([...gameCards.values()].some(a => a.length > 1)) gamesWithDupes += 1;
+    }
+
+    return { cards, dupes, gamesWithDupes };
+};
+
+// --- Свой инвентарь -------------------------------------------------------
 
 const loadMyInventory = () => new Promise((resolve, reject) => {
     manager.getInventoryContents(APPID, CONTEXT, true, (err, inv) => {
@@ -420,12 +442,15 @@ const loadMyInventoryWithRetry = async () => {
     return await loadMyInventoryPublic();
 };
 
+// --- Анонимная загрузка инвентаря партнёра --------------------------------
+
+// Заголовки как у curl: с «браузерными» Steam отвечал 429, с этими — 200.
 const fetchJSON = url => new Promise((resolve, reject) => {
     const req = https.get(url, {
-		headers: {
-			'User-Agent': 'curl/8.9.1',
-			'Accept': '*/*'
-		}
+        headers: {
+            'User-Agent': 'curl/8.9.1',
+            'Accept': '*/*'
+        }
     }, r => {
         if (r.statusCode !== 200) {
             r.resume();
@@ -478,10 +503,10 @@ const loadTheirInventoryAnon = async pid => {
                 amount: Number(a.amount || 1),
                 market_hash_name: String(d.market_hash_name || ''),
                 tags: (d.tags || []).map(t => ({
-					category: t.category,
-					name: t.localized_tag_name || t.name || '',
-					internal_name: t.internal_name || ''
-				}))
+                    category: t.category,
+                    name: t.localized_tag_name || t.name || '',
+                    internal_name: t.internal_name || ''
+                }))
             });
         }
 
@@ -497,6 +522,8 @@ const loadTheirInventoryAnon = async pid => {
     return all;
 };
 
+// --- Кэш инвентарей партнёров ---------------------------------------------
+
 const cachePath = pid => path.join(CACHE_DIR, `${pid}.json`);
 
 const slimItem = it => ({
@@ -505,7 +532,10 @@ const slimItem = it => ({
     contextid: CONTEXT,
     amount: Number(it.amount || 1),
     market_hash_name: String(it.market_hash_name || ''),
-    tags: (it.tags || []).map(t => ({ category: t.category, name: t.name }))
+    tags: (it.tags || []).map(t => ({
+        category: t.category,
+        name: t.name || t.localized_tag_name || ''
+    }))
 });
 
 const savePartnerCache = (pid, inv) => {
@@ -533,6 +563,8 @@ const dropPartnerCache = pid => {
         fs.unlinkSync(cachePath(pid));
     } catch { /* нет файла — не беда */ }
 };
+
+// --- Отступления после 429 -------------------------------------------------
 
 const cooldowns = readJSON(COOLDOWN_FILE, {});
 
@@ -562,15 +594,10 @@ const fmtLeft = ms => {
 
 const is429 = e => /\b429\b|too many requests/i.test(String(e.message || ''));
 
-// Глобальная пауза после 429: не обращаемся к инвентарям до её окончания.
-const getGlobal429Until = () => {
-    const rec = readJSON(GLOBAL_429_FILE, {});
-    return Number(rec.until) || 0;
-};
+const getGlobal429Until = () =>
+    Number(readJSON(GLOBAL_429_FILE, {}).until) || 0;
 
-const setGlobal429Until = ms => {
-    writeJSON(GLOBAL_429_FILE, { until: ms });
-};
+const setGlobal429Until = ms => writeJSON(GLOBAL_429_FILE, { until: ms });
 
 const clearGlobal429 = () => {
     try {
@@ -594,12 +621,13 @@ const tryAnonInventory = async pid => {
     return inv;
 };
 
+// Кэш, затем анонимный эндпоинт. При 429 — один отложенный повтор;
+// при втором 429 — отступление партнёра и глобальная пауза.
 const loadTheirInventoryWithCache = async pid => {
     const cached = loadPartnerCache(pid);
 
     if (cached) {
-        log(`${pid}: инвентарь партнёра взят из кэша ` +
-            `(${cached.length} предметов).`);
+        log(`${pid}: инвентарь партнёра взят из кэша (${cached.length} предметов).`);
 
         return cached;
     }
@@ -609,8 +637,7 @@ const loadTheirInventoryWithCache = async pid => {
     } catch (e) {
         if (!is429(e)) throw e;
 
-        log(`${pid}: HTTP 429 — повтор через ` +
-            `${Math.round(FOUR29_RETRY_MS / 60000)} мин.`);
+        log(`${pid}: HTTP 429 — повтор через ${Math.round(FOUR29_RETRY_MS / 60000)} мин.`);
 
         await sleep(FOUR29_RETRY_MS);
 
@@ -619,13 +646,10 @@ const loadTheirInventoryWithCache = async pid => {
         } catch (e2) {
             if (is429(e2)) {
                 setCooldown(pid);
-
-                const until = Date.now() + GLOBAL_429_PAUSE_MS;
-                setGlobal429Until(until);
+                setGlobal429Until(Date.now() + GLOBAL_429_PAUSE_MS);
 
                 log(`${pid}: HTTP 429 повторно — глобальная пауза на ` +
-                    `${Math.round(GLOBAL_429_PAUSE_MS / 60000)} мин. ` +
-                    `Свежие загрузки в этом прогоне прекращены.`);
+                    `${Math.round(GLOBAL_429_PAUSE_MS / 60000)} мин.`);
             }
 
             throw e2;
@@ -633,9 +657,14 @@ const loadTheirInventoryWithCache = async pid => {
     }
 };
 
+// --- Партиция обмена -------------------------------------------------------
+
 const dupesCount = cards => [...cards.values()]
     .reduce((s, arr) => s + Math.max(0, arr.length - 1), 0);
 
+// Мои дубли -> карты из дублей партнёра. Строгий режим: карта у меня
+// отсутствует. Нейтральный (если разрешён): любая другая карта набора,
+// но не та, которой у меня уже 2 и больше.
 const buildSwap = (myByGame, theirByGame, allowNeutral) => {
     const give = [];
     const receive = [];
@@ -653,11 +682,8 @@ const buildSwap = (myByGame, theirByGame, allowNeutral) => {
             return dupesCount(b[1]) - dupesCount(a[1]);
         });
 
-    let commonGames = games.length;
     let myDupeTotal = 0;
     let theirDupeTotal = 0;
-    let potentialStrict = 0;
-    const examples = [];
 
     for (const [game, myCards] of games) {
         const theirCards = theirByGame.get(game);
@@ -697,26 +723,15 @@ const buildSwap = (myByGame, theirByGame, allowNeutral) => {
 
                 if (theirs) {
                     strict += 1;
-                    potentialStrict += 1;
-
-                    if (examples.length < 10) {
-                        examples.push(
-                            `${game}: отдаю «${mine.name}», получаю «${theirs.name}»`
-                        );
-                    }
                 } else if (allowNeutral) {
                     theirs = theirDupes.find(d =>
-                        d.pos < d.items.length && d.name !== mine.name);
+                        d.pos < d.items.length &&
+                        d.name !== mine.name &&
+                        !((myCounts.get(d.name) || 0) > 1));
 
                     if (!theirs) continue;
 
                     neutral += 1;
-
-                    if (examples.length < 10) {
-                        examples.push(
-                            `${game}: нейтрально отдаю «${mine.name}», получаю «${theirs.name}»`
-                        );
-                    }
                 } else {
                     continue;
                 }
@@ -733,25 +748,14 @@ const buildSwap = (myByGame, theirByGame, allowNeutral) => {
         }
     }
 
-    log(`Диагностика партиции: общих наборов ${commonGames}, ` +
+    log(`Диагностика партиции: общих наборов ${games.length}, ` +
         `моих дублей ${myDupeTotal}, дублей партнёра ${theirDupeTotal}, ` +
-        `потенциальных строгих пар ${potentialStrict}.`);
-
-    if (!strict && examples.length) {
-        for (const e of examples) log(`  пример: ${e}`);
-    }
-
-    if (!strict && !neutral && commonGames) {
-        const firstGame = games[0][0];
-        const myNames = [...games[0][1].keys()].slice(0, 5);
-        const theirNames = [...theirByGame.get(firstGame).keys()].slice(0, 5);
-
-        log(`  мой набор «${firstGame}»: ${myNames.join(' | ')}`);
-        log(`  набор партнёра «${firstGame}»: ${theirNames.join(' | ')}`);
-    }
+        `пар: строгих ${strict}, нейтральных ${neutral}.`);
 
     return { give, receive, detail, strict, neutral };
 };
+
+// --- Отправка offer --------------------------------------------------------
 
 const sendOffer = async (pid, swap) => {
     const offer = manager.createOffer(pid);
@@ -761,6 +765,8 @@ const sendOffer = async (pid, swap) => {
     offer.addMyItems(swap.give);
     offer.addTheirItems(swap.receive);
 
+    // Проверка escrow: без мобильного аутентификатора у партнёра обмен
+    // зависнет в удержании — таких пропускаем.
     const esc = await new Promise(resolve => {
         try {
             offer.getUserDetails((err, me, them) => {
@@ -792,7 +798,8 @@ const sendOffer = async (pid, swap) => {
             }
 
             const needsConfirm =
-                status === TradeOfferManager.ETradeOfferState.CreatedNeedsConfirmation;
+                status === TradeOfferManager.ETradeOfferState.CreatedNeedsConfirmation ||
+                status === 'pending';
 
             resolve({ pending: needsConfirm, id: offer.id, err: null });
         });
@@ -801,6 +808,7 @@ const sendOffer = async (pid, swap) => {
     if (outcome.err) {
         const msg = String(outcome.err.message || '');
 
+        // Ошибки «item not available / invalid» — кэш партнёра устарел.
         const invalid =
             /invalid|not available|no longer|unavailable/i.test(msg);
 
@@ -817,58 +825,38 @@ const sendOffer = async (pid, swap) => {
         date: Date.now()
     };
     saveState();
-	
-    if (outcome.pending) {
-		const confirmNote = config.identitySecret
-			? 'Подтверждение выполнится автоматически.'
-			: 'Проверьте мобильное приложение Steam: может потребоваться подтверждение.';
 
-		log(`Offer #${outcome.id} для ${pid} отправлен: ${swap.give.length} карт ` +
-			`(строгих: ${swap.strict}${swap.neutral ? `, нейтральных: ${swap.neutral}` : ''}). ` +
-			`${confirmNote}`);
+    const kinds =
+        `строгих ${swap.strict}${swap.neutral ? `, нейтральных ${swap.neutral}` : ''}`;
 
-		await notify(
-			`Offer #${outcome.id} для ${pid}: ${swap.give.length} карт ` +
-			`(строгих ${swap.strict}${swap.neutral ? `, нейтральных ${swap.neutral}` : ''}). ` +
-			(config.identitySecret
-				? 'Подтверждение автоматически.'
-				: 'Проверьте мобильное приложение Steam.')
-		);
+    const confirmNote = config.identitySecret
+        ? 'Подтверждение выполнится автоматически.'
+        : 'Проверьте мобильное приложение Steam: может потребоваться подтверждение.';
 
-		for (const d of swap.detail.slice(0, 5)) log(`  ${d}`);
+    log(`Offer #${outcome.id} для ${pid} отправлен: ${swap.give.length} карт ` +
+        `(${kinds}). ${confirmNote}`);
 
-		if (swap.detail.length > 5) {
-			log(`  ...и ещё ${swap.detail.length - 5} обменов.`);
-		}
-    } else {
-        log(`Offer #${outcome.id} для ${pid} отправлен без подтверждения ` +
-            `(${swap.give.length} карт).`);
+    await notify(
+        `Offer #${outcome.id} для ${pid}: ${swap.give.length} карт (${kinds}). ` +
+        (config.identitySecret
+            ? 'Подтверждение автоматически.'
+            : 'Проверьте мобильное приложение Steam.')
+    );
+
+    for (const d of swap.detail.slice(0, 5)) log(`  ${d}`);
+
+    if (swap.detail.length > 5) {
+        log(`  ...и ещё ${swap.detail.length - 5} обменов.`);
     }
 
     return { sent: true, invalid: false };
 };
 
-const inventoryStats = byGame => {
-    let cards = 0;
-    let dupes = 0;
-    let gamesWithDupes = 0;
-
-    for (const [, gameCards] of byGame) {
-        for (const [, arr] of gameCards) {
-            cards += arr.length;
-
-            if (arr.length > 1) dupes += arr.length - 1;
-        }
-
-        if ([...gameCards.values()].some(a => a.length > 1)) gamesWithDupes += 1;
-    }
-
-    return { cards, dupes, gamesWithDupes };
-};
+// --- Основной прогон -------------------------------------------------------
 
 const run = async () => {
     await waitForWebSession();
-    await sleep(OFFER_SETTLE_MS);
+    await sleep(OFFER_SETTLE_MS); // poll успевает поднять события по прежним offer
 
     if (user.steamID) {
         log(`Аккаунт: ${user.steamID.getSteamID64()}.`);
@@ -882,8 +870,8 @@ const run = async () => {
     const globalUntil = getGlobal429Until();
 
     if (globalUntil > Date.now()) {
-        log(`Глобальная пауза после HTTP 429 активна ещё ${fmtLeft(globalUntil)}. ` +
-            `Свежие загрузки инвентарей сегодня не выполняются; кэшированные партнёры будут обработаны.`);
+        log(`Глобальная пауза после HTTP 429 активна ещё ${fmtLeft(globalUntil)}: ` +
+            `свежие загрузки не выполняются, кэшированные партнёры обрабатываются.`);
     } else if (globalUntil) {
         clearGlobal429();
         log('Глобальная пауза после HTTP 429 закончилась.');
@@ -916,6 +904,7 @@ const run = async () => {
         return;
     }
 
+    // Активные отправленные offer: не плодим вторых к тем же партнёрам.
     const activeSent = await new Promise(resolve => {
         manager.getOffers(ACTIVE_FILTER, (err, sent) => {
             resolve(err ? [] : (sent || []));
@@ -927,6 +916,7 @@ const run = async () => {
             o.state === TradeOfferManager.ETradeOfferState.CreatedNeedsConfirmation)
         .map(o => String(o.partner)));
 
+    // Уборка устаревших pending (старше 30 дней).
     for (const [id, rec] of Object.entries(state.pending)) {
         if (Date.now() - (rec.date || 0) > PENDING_MAX_AGE_MS) {
             log(`Offer #${id} не получил исхода за 30 дней — снимаю с учёта.`);
@@ -941,6 +931,7 @@ const run = async () => {
     let freshLeft = Math.max(1, Number(config.freshPerRun) || 1);
     let freshBlocked = getGlobal429Until() > Date.now();
 
+    // Сначала партнёры с живым кэшем, затем без кэша.
     const ordered = [...partners].sort(
         (a, b) => (loadPartnerCache(a) ? 0 : 1) - (loadPartnerCache(b) ? 0 : 1));
 
@@ -957,12 +948,9 @@ const run = async () => {
             continue;
         }
 
-        const hasCache = !!loadPartnerCache(pid);
-
-        if (!hasCache) {
+        if (!loadPartnerCache(pid)) {
             if (freshBlocked) {
-                log(`${pid}: кэша нет, но активна глобальная пауза после HTTP 429 — ` +
-                    `откладываю до следующего прогона.`);
+                log(`${pid}: кэша нет, но активна пауза после HTTP 429 — откладываю до следующего прогона.`);
                 continue;
             }
 
@@ -980,23 +968,15 @@ const run = async () => {
         try {
             theirInv = await loadTheirInventoryWithCache(pid);
         } catch (e) {
-            const msg = String(e.message || '');
-
             if (is429(e)) {
-                // Не возвращаем freshLeft: после 429 продолжать запросы
-                // к Steam бессмысленно и вредно при IP-лимите.
+                // После 429 свежие загрузки в этом прогоне прекращаем.
                 freshLeft = 0;
                 freshBlocked = true;
-
-                if (getGlobal429Until() <= Date.now()) {
-                    const until = Date.now() + GLOBAL_429_PAUSE_MS;
-                    setGlobal429Until(until);
-                }
 
                 log(`${pid}: инвентарь не загружен (HTTP 429). ` +
                     `Свежие загрузки в этом прогоне прекращены.`);
             } else {
-                log(`${pid}: инвентарь не загружен (${msg}) — пропускаю.`);
+                log(`${pid}: инвентарь не загружен (${String(e.message || '')}) — пропускаю.`);
             }
 
             continue;
@@ -1011,9 +991,11 @@ const run = async () => {
 
         if (!swap.give.length) {
             log(`${pid}: взаимовыгодных обменов не найдено. ` +
-                (theirStats.dupes
-                    ? 'У партнёра есть дубли, но не совпадают с вашими недостающими картами same-set.'
-                    : 'У партнёра нет дублей карточек — по текущей стратегии обмен невозможен.'));
+                (theirStats.cards
+                    ? (theirStats.dupes
+                        ? 'У партнёра есть дубли, но не совпадают с вашими недостающими картами same-set.'
+                        : 'У партнёра есть карточки, но нет дублей.')
+                    : 'У партнёра нет торговых карточек.'));
         } else {
             candidates += 1;
 
