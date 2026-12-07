@@ -3,19 +3,16 @@
 
 // card_trade.js — обмен дублирующихся карточек Steam с ботами-партнёрами
 // (1:1 same-set: отдаю дубль, получаю карту того же набора; количество
-// карт с обеих сторон всегда одинаково). Версия 9.3.
+// карт с обеих сторон всегда одинаково). Версия 9.4.
 //
-// Отличия от 9.2:
-//   1. Анонимные запросы инвентаря идут с заголовками curl: Steam отвечал
-//      429 на «браузерные» заголовки Node, а на User-Agent curl/Accept */* — 200.
-//   2. Теги партнёров читаются из localized_tag_name; категории тегов
-//      сравниваются без учёта регистра («Game» / «game»).
-//   3. Названия состояний offer — через ETradeOfferState (getStateName
-//      в библиотеке отсутствует).
-//   4. Telegram-уведомление при каждом отправленном offer.
-//   5. Нейтральные обмены не берут карту, которой у вас уже 2 и больше.
-//   6. Диагностика партиции в логе.
-//   7. После двойного 429: повтор через 10 мин, глобальная пауза 60 мин.
+// Отличия от 9.3:
+//   1. Партнёры в config.tradePartners: steamid64, Trade URL с токеном
+//      или объект {id, token}; плюс необязательная карта config.tradeTokens.
+//   2. Недрузья без токена пропускаются ДО загрузки инвентаря (свежий
+//      снимок не тратится, ошибки (15) нет). Токен передаётся в offer.
+//   3. Фольга — отдельный «набор» ("<игра> [FOIL]"): обычная карта на
+//      фольгу и обратно больше не меняется.
+//   4. Ошибка (15) (AccessDenied) — отступление партнёра на 2 часа.
 //
 // Запуск: node card_trade.js
 // Замок от параллельного запуска: data/card_trade.lock.
@@ -45,10 +42,13 @@ const OFFER_SETTLE_MS = 8000;
 const START_PAUSE_MS = 90000;
 const FOUR29_RETRY_MS = 10 * 60 * 1000;
 const GLOBAL_429_PAUSE_MS = 60 * 60 * 1000;
+const ACCESS_DENIED_COOLDOWN_MS = 2 * 60 * 60 * 1000;
 const WEB_SESSION_TIMEOUT_MS = 30000;
 const REFRESH_SESSION_TIMEOUT_MS = 20000;
 const LOCK_FRESH_MS = 30 * 60 * 1000;
 const PENDING_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+
+const STEAM64_BASE = 76561197960265728n;
 
 const ACTIVE_FILTER =
     (TradeOfferManager.EOfferFilter &&
@@ -131,7 +131,6 @@ const hhmm = () => {
 
 const log = msg => console.log(`[${hhmm()}] ${msg}`);
 
-// Название состояния offer.
 const stateName = s =>
     (TradeOfferManager.ETradeOfferState &&
         TradeOfferManager.ETradeOfferState[s]) || String(s);
@@ -160,6 +159,65 @@ const notify = async text => {
     }
 };
 
+// --- Разбор списка партнёров ----------------------------------------------
+
+const accountIdToSteam64 = acc => String(BigInt(acc) + STEAM64_BASE);
+
+// Элемент tradePartners -> { id, token } либо null.
+const parsePartner = entry => {
+    if (entry && typeof entry === 'object') {
+        const base = parsePartner(entry.id || entry.url || entry.steamid);
+
+        if (!base) return null;
+
+        return { id: base.id, token: String(entry.token || base.token || '') };
+    }
+
+    const s = String(entry || '').trim();
+
+    if (!s) return null;
+
+    if (/tradeoffer\/new/i.test(s)) {
+        const partner = (s.match(/[?&]partner=(\d+)/i) || [])[1];
+        const token = (s.match(/[?&]token=([\w-]+)/i) || [])[1] || '';
+
+        if (!partner) return null;
+
+        return { id: accountIdToSteam64(partner), token };
+    }
+
+    if (/^\d{17}$/.test(s)) return { id: s, token: '' };
+
+    // Короткий код друга (accountid).
+    if (/^\d{1,10}$/.test(s)) return { id: accountIdToSteam64(s), token: '' };
+
+    return null;
+};
+
+const buildPartners = () => {
+    const raw = Array.isArray(config.tradePartners) ? config.tradePartners : [];
+    const extra = (config.tradeTokens && typeof config.tradeTokens === 'object')
+        ? config.tradeTokens : {};
+
+    const byId = new Map();
+
+    for (const entry of raw) {
+        const p = parsePartner(entry);
+
+        if (!p) {
+            log(`Не удалось разобрать партнёра в config.json: ${JSON.stringify(entry)}`);
+            continue;
+        }
+
+        const token = p.token || String(extra[p.id] || '');
+        const prev = byId.get(p.id);
+
+        byId.set(p.id, { id: p.id, token: token || (prev ? prev.token : '') });
+    }
+
+    return [...byId.values()];
+};
+
 const user = new SteamUser({
     dataDirectory: DATA,
     renewRefreshTokens: true
@@ -172,8 +230,6 @@ const manager = new TradeOfferManager({
     identitySecret: config.identitySecret || undefined
 });
 
-// Восстанавливаем poll-данные: без них все прежние offer при старте
-// помечались бы как «неизвестные отправленные».
 try {
     if (fs.existsSync(POLL_FILE)) {
         manager.pollData = JSON.parse(fs.readFileSync(POLL_FILE, 'utf8'));
@@ -310,7 +366,6 @@ const waitForWebSession = () => new Promise((resolve, reject) => {
     }, 500);
 });
 
-// Принудительное обновление веб-сессии: ждём НОВОЕ событие webSession.
 const refreshWebSession = () => new Promise((resolve, reject) => {
     const before = webSessionCount;
 
@@ -343,18 +398,29 @@ const tagName = t =>
 const isCard = item => (item.tags || []).some(t =>
     catIs(t, 'item_class') && /trading card/i.test(tagName(t)));
 
+const isFoil = item =>
+    /\(Foil\)/i.test(String(item.market_hash_name || '')) ||
+    (item.tags || []).some(t =>
+        catIs(t, 'cardborder') && /foil/i.test(tagName(t)));
+
+// «Набор»: игра, а для фольги — отдельный набор "<игра> [FOIL]".
 const cardGame = item => {
     const t = (item.tags || []).find(x => catIs(x, 'game'));
 
-    if (t && tagName(t)) return tagName(t);
+    let game;
 
-    const m = String(item.market_hash_name || '')
-        .match(/^(.*\S)\s+-\s+(?:Foil\s+)?Trading Card$/);
+    if (t && tagName(t)) {
+        game = tagName(t);
+    } else {
+        const m = String(item.market_hash_name || '')
+            .match(/^(.*\S)\s+-\s+(?:Foil\s+)?Trading Card$/);
 
-    return m ? m[1] : String(item.market_hash_name || '');
+        game = m ? m[1] : String(item.market_hash_name || '');
+    }
+
+    return isFoil(item) ? `${game} [FOIL]` : game;
 };
 
-// Индекс инвентаря: игра -> (market_hash_name -> массив предметов).
 const buildIndex = inv => {
     const byGame = new Map();
 
@@ -504,8 +570,7 @@ const loadTheirInventoryAnon = async pid => {
                 market_hash_name: String(d.market_hash_name || ''),
                 tags: (d.tags || []).map(t => ({
                     category: t.category,
-                    name: t.localized_tag_name || t.name || '',
-                    internal_name: t.internal_name || ''
+                    name: t.localized_tag_name || t.name || ''
                 }))
             });
         }
@@ -564,7 +629,7 @@ const dropPartnerCache = pid => {
     } catch { /* нет файла — не беда */ }
 };
 
-// --- Отступления после 429 -------------------------------------------------
+// --- Отступления -----------------------------------------------------------
 
 const cooldowns = readJSON(COOLDOWN_FILE, {});
 
@@ -573,8 +638,8 @@ const saveCooldowns = () => writeJSON(COOLDOWN_FILE, cooldowns);
 const partnerOnCooldown = pid =>
     cooldowns[pid] && cooldowns[pid] > Date.now();
 
-const setCooldown = pid => {
-    cooldowns[pid] = Date.now() + PARTNER_COOLDOWN_MS;
+const setCooldown = (pid, ms) => {
+    cooldowns[pid] = Date.now() + (ms || PARTNER_COOLDOWN_MS);
     saveCooldowns();
 };
 
@@ -621,8 +686,6 @@ const tryAnonInventory = async pid => {
     return inv;
 };
 
-// Кэш, затем анонимный эндпоинт. При 429 — один отложенный повтор;
-// при втором 429 — отступление партнёра и глобальная пауза.
 const loadTheirInventoryWithCache = async pid => {
     const cached = loadPartnerCache(pid);
 
@@ -662,9 +725,6 @@ const loadTheirInventoryWithCache = async pid => {
 const dupesCount = cards => [...cards.values()]
     .reduce((s, arr) => s + Math.max(0, arr.length - 1), 0);
 
-// Мои дубли -> карты из дублей партнёра. Строгий режим: карта у меня
-// отсутствует. Нейтральный (если разрешён): любая другая карта набора,
-// но не та, которой у меня уже 2 и больше.
 const buildSwap = (myByGame, theirByGame, allowNeutral) => {
     const give = [];
     const receive = [];
@@ -757,16 +817,18 @@ const buildSwap = (myByGame, theirByGame, allowNeutral) => {
 
 // --- Отправка offer --------------------------------------------------------
 
-const sendOffer = async (pid, swap) => {
+const sendOffer = async (partner, swap) => {
+    const pid = partner.id;
     const offer = manager.createOffer(pid);
 
     offer.setMessage('1:1 same-set trading card swap');
 
+    // Trade-токен нужен, если партнёр не в друзьях.
+    if (partner.token) offer.setToken(partner.token);
+
     offer.addMyItems(swap.give);
     offer.addTheirItems(swap.receive);
 
-    // Проверка escrow: без мобильного аутентификатора у партнёра обмен
-    // зависнет в удержании — таких пропускаем.
     const esc = await new Promise(resolve => {
         try {
             offer.getUserDetails((err, me, them) => {
@@ -808,11 +870,18 @@ const sendOffer = async (pid, swap) => {
     if (outcome.err) {
         const msg = String(outcome.err.message || '');
 
-        // Ошибки «item not available / invalid» — кэш партнёра устарел.
         const invalid =
             /invalid|not available|no longer|unavailable/i.test(msg);
 
         log(`Offer для ${pid}: ошибка — ${msg}.`);
+
+        // (15) AccessDenied: не друзья без верного токена и т. п.
+        if (/\(15\)/.test(msg) || outcome.err.eresult === 15) {
+            setCooldown(pid, ACCESS_DENIED_COOLDOWN_MS);
+
+            log(`${pid}: доступ запрещён (15) — проверьте дружбу или Trade URL с токеном; ` +
+                `отступление ${Math.round(ACCESS_DENIED_COOLDOWN_MS / 3600000)} ч.`);
+        }
 
         return { sent: false, invalid };
     }
@@ -852,11 +921,20 @@ const sendOffer = async (pid, swap) => {
     return { sent: true, invalid: false };
 };
 
+// Друг ли партнёр. null — список друзей не загружен (решить нельзя).
+const isFriend = pid => {
+    const friends = user.myFriends || {};
+
+    if (!Object.keys(friends).length) return null;
+
+    return friends[pid] === SteamUser.EFriendRelationship.Friend;
+};
+
 // --- Основной прогон -------------------------------------------------------
 
 const run = async () => {
     await waitForWebSession();
-    await sleep(OFFER_SETTLE_MS); // poll успевает поднять события по прежним offer
+    await sleep(OFFER_SETTLE_MS);
 
     if (user.steamID) {
         log(`Аккаунт: ${user.steamID.getSteamID64()}.`);
@@ -880,13 +958,11 @@ const run = async () => {
     log(`Пауза ${Math.round(START_PAUSE_MS / 1000)} с после старта сессии.`);
     await sleep(START_PAUSE_MS);
 
-    const partners = Array.isArray(config.tradePartners)
-        ? config.tradePartners.map(String)
-        : [];
+    const partners = buildPartners();
 
     if (!partners.length) {
-        log('В config.json нет tradePartners. Добавьте steamid64 ботов, например: ' +
-            '"tradePartners": ["7656119XXXXXXXXXX"], и запустите снова.');
+        log('В config.json нет tradePartners. Добавьте steamid64 ботов или Trade URL, ' +
+            'например: "tradePartners": ["7656119XXXXXXXXXX"], и запустите снова.');
         finish();
         return;
     }
@@ -904,7 +980,6 @@ const run = async () => {
         return;
     }
 
-    // Активные отправленные offer: не плодим вторых к тем же партнёрам.
     const activeSent = await new Promise(resolve => {
         manager.getOffers(ACTIVE_FILTER, (err, sent) => {
             resolve(err ? [] : (sent || []));
@@ -916,7 +991,6 @@ const run = async () => {
             o.state === TradeOfferManager.ETradeOfferState.CreatedNeedsConfirmation)
         .map(o => String(o.partner)));
 
-    // Уборка устаревших pending (старше 30 дней).
     for (const [id, rec] of Object.entries(state.pending)) {
         if (Date.now() - (rec.date || 0) > PENDING_MAX_AGE_MS) {
             log(`Offer #${id} не получил исхода за 30 дней — снимаю с учёта.`);
@@ -931,11 +1005,12 @@ const run = async () => {
     let freshLeft = Math.max(1, Number(config.freshPerRun) || 1);
     let freshBlocked = getGlobal429Until() > Date.now();
 
-    // Сначала партнёры с живым кэшем, затем без кэша.
     const ordered = [...partners].sort(
-        (a, b) => (loadPartnerCache(a) ? 0 : 1) - (loadPartnerCache(b) ? 0 : 1));
+        (a, b) => (loadPartnerCache(a.id) ? 0 : 1) - (loadPartnerCache(b.id) ? 0 : 1));
 
-    for (const pid of ordered) {
+    for (const partner of ordered) {
+        const pid = partner.id;
+
         if (exiting) break;
 
         if (partnerOnCooldown(pid)) {
@@ -945,6 +1020,13 @@ const run = async () => {
 
         if (busy.has(pid)) {
             log(`${pid}: уже есть активный offer — пропускаю в этом прогоне.`);
+            continue;
+        }
+
+        // Недруг без токена: offer всё равно закончится ошибкой (15).
+        if (!partner.token && isFriend(pid) === false) {
+            log(`${pid}: не в друзьях и нет Trade URL с токеном — пропускаю ` +
+                `(добавьте в друзья или укажите ссылку в tradePartners/tradeTokens).`);
             continue;
         }
 
@@ -969,7 +1051,6 @@ const run = async () => {
             theirInv = await loadTheirInventoryWithCache(pid);
         } catch (e) {
             if (is429(e)) {
-                // После 429 свежие загрузки в этом прогоне прекращаем.
                 freshLeft = 0;
                 freshBlocked = true;
 
@@ -999,7 +1080,7 @@ const run = async () => {
         } else {
             candidates += 1;
 
-            const res = await sendOffer(pid, swap);
+            const res = await sendOffer(partner, swap);
 
             if (res.sent) sentCount += 1;
 
