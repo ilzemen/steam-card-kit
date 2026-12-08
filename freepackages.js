@@ -31,6 +31,11 @@
 // Лимиты Steam: около 50 активаций в час (ASF держит 30 за 1,5 часа) —
 // поэтому за прогон делается не больше ACTIVATE_LIMIT_PER_RUN попыток.
 //
+// Lock: в файл пишется PID; при следующем запуске процесс под ним
+// проверяется через process.kill(pid, 0). Lock от мёртвого процесса
+// (kill -9, обрыв SSH) удаляется автоматически — ручная зачистка
+// не нужна; блокируется только живой свежий прогон.
+//
 // Запуск: node freepackages.js
 
 const fs = require('fs');
@@ -86,15 +91,47 @@ if (!fs.existsSync(DATA)) {
     fs.mkdirSync(DATA, { recursive: true });
 }
 
+// Lock с проверкой живости процесса: блокирует только живой свежий
+// прогон; lock от умершего процесса удаляется без ручного вмешательства.
+let lockAlive = false;
+
 if (fs.existsSync(LOCK_FILE)) {
+    const lockPid = Number(
+        fs.readFileSync(LOCK_FILE, 'utf8').trim()
+    );
+
+    if (Number.isInteger(lockPid) && lockPid > 0) {
+        try {
+            process.kill(lockPid, 0);
+            lockAlive = true;
+        } catch (error) {
+            // ESRCH — процесса нет, lock мёртв; EPERM — процесс есть,
+            // но не наш, на всякий случай считаем живым.
+            lockAlive = error.code === 'EPERM';
+        }
+    }
+}
+
+if (lockAlive) {
     const lockAge = Date.now() - fs.statSync(LOCK_FILE).mtimeMs;
 
     if (lockAge < LOCK_FRESH_MS) {
-        console.log('freepackages уже запущен: свежий lock. Выходим.');
+        console.log('freepackages уже запущен: живой lock. Выходим.');
         process.exit(0);
     }
 
-    console.log('Lock устарел; предыдущий запуск считается аварийным.');
+    console.log(
+        'Lock указывает на живой процесс, но старше 2 часов — ' +
+        'вероятно, PID переиспользован. Продолжаю.'
+    );
+} else if (fs.existsSync(LOCK_FILE)) {
+    console.log('Lock от мёртвого процесса — удаляю и продолжаю.');
+
+    try {
+        fs.unlinkSync(LOCK_FILE);
+    } catch {
+        // Не критично.
+    }
 }
 
 fs.writeFileSync(LOCK_FILE, String(process.pid));
@@ -246,7 +283,10 @@ user.on('licenses', licenses => {
 
     if (!initialLicensesLoaded && items.length && ownedSubs.size === 0) {
         try {
-            log('Диагностика лицензии: ' + JSON.stringify(items[0]).slice(0, 400));
+            log(
+                'Диагностика лицензии: ' +
+                JSON.stringify(items[0]).slice(0, 400)
+            );
         } catch {
             log('Диагностика лицензии: объект не сериализуется.');
         }
