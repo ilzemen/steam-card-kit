@@ -16,18 +16,20 @@
 //      enablePicsCache здесь принципиально не включается: на большой
 //      библиотеке он тянет appinfo по всему каталогу и падает на
 //      известном баге steam-user с null-буферами пакетов).
+//      Первое событие после логона — вся библиотека; последующие —
+//      фактические выдачи лицензий (по ним подтверждаем активации).
 //   2. Загрузка списка пакетов (config.freePackagesListUrl или файл).
 //   3. Фильтрация: уже имеющиеся — вон; классификация остальных через
 //      анонимный packagedetails:
 //        - price.final === 0            -> очередь активации (бесплатно сейчас);
 //        - price.final > 0              -> пропущен (промо закончилось);
 //        - странички нет (success:false)-> очередь слепых попыток.
-//   4. Активация порцией (лимит за прогон), с паузами; состояние
-//      переживает прогоны в data/freepackages_state.json.
+//   4. Активация порцией (лимит за прогон по ВСЕМ попыткам, не только
+//      успешным), с паузами; состояние переживает прогоны в
+//      data/freepackages_state.json.
 //
 // Лимиты Steam: около 50 активаций в час (ASF держит 30 за 1,5 часа) —
-// поэтому за прогон активируется не больше ACTIVATE_LIMIT_PER_RUN
-// пакетов, остальное остаётся в очереди.
+// поэтому за прогон делается не больше ACTIVATE_LIMIT_PER_RUN попыток.
 //
 // Запуск: node freepackages.js
 
@@ -47,14 +49,16 @@ const STORE_REGION = 'ru';
 const STORE_LANGUAGE = 'russian';
 const STORE_TIMEOUT_MS = 20000;
 const STORE_PAUSE_MS = 1800;
-const CHECK_LIMIT_PER_RUN = 150;
+const CHECK_LIMIT_PER_RUN = 600;
+const CHECK_PROGRESS_STEP = 25;
 const MAX_CONSECUTIVE_FAILURES = 10;
 
 const ACTIVATE_LIMIT_PER_RUN = 30;
 const ACTIVATE_PAUSE_MS = 12000;
+const LICENSE_CONFIRMATION_WAIT_MS = 3000;
 
 const MAX_ATTEMPTS = 3;
-const ATTEMPT_RETRY_DELAY_MS = 24 * 60 * 60 * 1000;
+const ATTEMPT_RETRY_DELAY_MS = 2 * 60 * 60 * 1000;
 
 const LOCK_FRESH_MS = 2 * 60 * 60 * 1000;
 const LOGON_SETTLE_MS = 8000;
@@ -159,6 +163,8 @@ const store = new SteamStore({ timeout: 30000 });
 let webSessionCookies = null;
 let ownedSubs = new Set();
 let licensesReceived = false;
+let initialLicensesLoaded = false;
+const grantedSubs = new Set();
 
 user.on('refreshToken', token => {
     try {
@@ -220,20 +226,27 @@ user.on('licenses', licenses => {
         items = Object.values(licenses);
     }
 
-    ownedSubs = new Set(
-        items
-            .map(pickPackageId)
-            .filter(subid => Number.isInteger(subid) && subid > 0)
-    );
+    const ids = items
+        .map(pickPackageId)
+        .filter(subid => Number.isInteger(subid) && subid > 0);
+
+    if (!initialLicensesLoaded) {
+        // Первое событие после логона — вся библиотека аккаунта.
+        initialLicensesLoaded = true;
+        ownedSubs = new Set(ids);
+    } else {
+        // Последующие события — фактическая выдача лицензий.
+        ids.forEach(subid => {
+            ownedSubs.add(subid);
+            grantedSubs.add(subid);
+        });
+    }
 
     licensesReceived = true;
 
-    if (items.length && ownedSubs.size === 0) {
+    if (!initialLicensesLoaded && items.length && ownedSubs.size === 0) {
         try {
-            log(
-                'Диагностика лицензии: ' +
-                JSON.stringify(items[0]).slice(0, 400)
-            );
+            log('Диагностика лицензии: ' + JSON.stringify(items[0]).slice(0, 400));
         } catch {
             log('Диагностика лицензии: объект не сериализуется.');
         }
@@ -404,8 +417,8 @@ const fetchPackageDetails = async subid => {
     };
 };
 
-// Толерантный парсер списка: числа, строки-числа, словари
-// {"subid": "название"} (subid в ключе), объекты с полем subid/id.
+// Толерантный парсер списка: JSON (subid в ключах или полях) и обычный
+// текст — числа в строках, в том числе через запятую.
 const extractSubIds = raw => {
     const out = new Set();
 
@@ -656,14 +669,24 @@ const run = async () => {
             activationQueue.push(subid);
         }
 
+        if (checked % CHECK_PROGRESS_STEP === 0) {
+            log(
+                `Классификация: проверено ${checked} из ` +
+                `${Math.min(pending.length, CHECK_LIMIT_PER_RUN)}...`
+            );
+        }
+
         await sleep(STORE_PAUSE_MS);
     }
 
     state.queue = [...new Set(state.queue)];
     saveState();
 
-    // Активация: до ACTIVATE_LIMIT_PER_RUN за прогон.
+    // Активация: до ACTIVATE_LIMIT_PER_RUN попыток за прогон —
+    // считаются все попытки, не только успешные, иначе прогон
+    // на очереди из одних отказов растягивается на полчаса.
     let activated = 0;
+    let attempts = 0;
 
     for (
         let position = 0;
@@ -672,10 +695,12 @@ const run = async () => {
     ) {
         const subid = activationQueue[position];
 
-        if (activated >= ACTIVATE_LIMIT_PER_RUN) {
+        if (attempts >= ACTIVATE_LIMIT_PER_RUN) {
             state.queue.push(...activationQueue.slice(position));
             break;
         }
+
+        attempts += 1;
 
         const result = await addFreeLicense(subid);
 
@@ -689,7 +714,19 @@ const run = async () => {
                 (result.error && result.error.message) || ''
             );
 
-            if (isOwnedLike(message)) {
+            // Steam может выдать лицензию, но прислать не-JSON ответ —
+            // steamstore оборачивает это в «Malformed response».
+            // Даём событию licenses время дойти и проверяем факт выдачи.
+            await sleep(LICENSE_CONFIRMATION_WAIT_MS);
+
+            if (grantedSubs.has(subid)) {
+                activated += 1;
+                markProcessed(subid, 'ok', {
+                    note: 'лицензия подтверждена после ошибки'
+                });
+
+                log(`Активирован (подтверждено по лицензии): sub ${subid}.`);
+            } else if (isOwnedLike(message)) {
                 markProcessed(subid, 'ok', { note: 'уже был' });
 
                 log(`Активирован (уже был): sub ${subid}.`);
@@ -736,7 +773,7 @@ const run = async () => {
     }).length;
 
     log(
-        `Активировано за прогон: ${activated}. ` +
+        `Активировано за прогон: ${activated} (попыток: ${attempts}). ` +
         `Проверено: ${checked}. ` +
         `Осталось необработанных: ${remaining}` +
         (stoppedBy ? ` (остановлено: ${stoppedBy})` : '') +
