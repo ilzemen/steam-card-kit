@@ -1,24 +1,32 @@
 #!/usr/bin/env node
 'use strict';
 
-// promo_claim.js — автоматическое добавление временных бесплатных раздач Steam
-// ("Free to Keep" / Limited Free Promotional Package).
+// promo_claim.js — автоматическое добавление бесплатных раздач Steam.
 //
-// Кандидат:
-//   - PICS-изменённый package;
-//   - billingtype === 0;
-//   - extended.freepromotion === 1;
-//   - appid отсутствует в all_owned_apps.txt.
+// Роли скриптов конвейера:
+//   promo_claim.js — живые раздачи: скан поиска магазина (то, что раздаётся
+//     прямо сейчас) + PICS-дельта (момент запуска нового промо);
+//   freepackages.js — зачистка исторического списка бесплатных пакетов.
 //
-// Активация:
-//   - steamstore.addFreeLicense(subid);
-//   - requestFreeLicense(appid) используется только как fallback.
+// Источник 1 — скан поиска магазина (maxprice=free, specials):
+//   приложения из выдачи проверяются через appdetails; если is_free === true
+//   и приложения нет в библиотеке — кандидат. Активация: перебор пакетов
+//   приложения через store.addFreeLicense(subid) (Steam отклоняет платные
+//   sub, это безопасно), затем fallback user.requestFreeLicense(appid).
+//   Особенность Free to Keep: промо-subid часто не имеет странички в
+//   магазине, поэтому packagedetails для таких раздач бесполезен —
+//   отсюда перебор пакетов.
 //
-// Состояние:
-//   data/promo_state.json
+// Источник 2 — PICS-дельта изменённых пакетов:
+//   каждый пакет проверяется анонимно через packagedetails; промо —
+//   price.final === 0 при price.initial > 0 (промо со страничкой).
 //
-// Запуск:
-//   node promo_claim.js
+// Фильтр карточек (category 29) опционален: config.promoClaimCardsOnly,
+// по умолчанию выключен — лицензии Free to Keep карточки не дропают
+// никогда (документация Steamworks), скрипт строит библиотеку.
+//
+// Состояние: data/promo_state.json
+// Запуск: node promo_claim.js
 
 const fs = require('fs');
 const path = require('path');
@@ -34,11 +42,23 @@ const STATE_FILE = path.join(DATA, 'promo_state.json');
 const LOCK_FILE = path.join(DATA, 'promo_claim.lock');
 
 const MAX_PENDING_PER_RUN = 12000;
-const PRODUCT_INFO_CHUNK = 300;
-const CHUNK_PAUSE_MS = 500;
+const STORE_CHECK_LIMIT_PER_RUN = 250;
+const STORE_CHECK_PAUSE_MS = 1800;
+const STORE_REQUEST_TIMEOUT_MS = 20000;
+const STORE_MAX_CONSECUTIVE_FAILURES = 10;
+const STORE_REGION = 'ru';
+const STORE_LANGUAGE = 'russian';
+
+const SEARCH_PATH = '/search/?maxprice=free&specials=1&ndl=1';
+const SEARCH_APPS_LIMIT = 12;
+const SEARCH_PAUSE_MS = 1500;
+
+const CARDS_CATEGORY_ID = 29;
+const CARDS_CHECK_LIMIT_PER_RUN = 40;
 
 const MAX_CLAIM_PER_RUN = 15;
 const CLAIM_PAUSE_MS = 5000;
+const CLAIM_SUB_ATTEMPTS_LIMIT = 6;
 
 const MAX_RETRY_ATTEMPTS = 5;
 const RETRY_DELAY_MS = 30 * 60 * 1000;
@@ -47,6 +67,7 @@ const LOOKBACK_LIMIT = 5000;
 const LOCK_FRESH_MS = 60 * 60 * 1000;
 const LOGON_SETTLE_MS = 5000;
 const WEB_SESSION_TIMEOUT_MS = 45000;
+const CHECKED_TTL_MS = 24 * 60 * 60 * 1000;
 
 let config = {};
 
@@ -61,6 +82,9 @@ try {
 
     process.exit(1);
 }
+
+const claimCardsOnly = config.promoClaimCardsOnly === true;
+const searchEnabled = config.promoScanSearch !== false;
 
 if (!fs.existsSync(DATA)) {
     fs.mkdirSync(DATA, { recursive: true });
@@ -122,8 +146,8 @@ const state = readJSON(STATE_FILE, {
     lastRun: 0,
     pending: [],
     retry: {},
-    denied: {},
-    claimed: {}
+    claimed: {},
+    checked: {}
 });
 
 state.pending = Array.isArray(state.pending)
@@ -131,8 +155,8 @@ state.pending = Array.isArray(state.pending)
     : [];
 
 state.retry = state.retry || {};
-state.denied = state.denied || {};
 state.claimed = state.claimed || {};
+state.checked = state.checked || {};
 
 const saveState = () => writeJSON(STATE_FILE, state);
 
@@ -381,167 +405,291 @@ const getProductChanges = sinceChangeNumber =>
         );
     });
 
-const getProductInfo = packageIds =>
-    new Promise((resolve, reject) => {
-        user.getProductInfo(
-            [],
-            packageIds,
-            true,
-            (error, apps, packages) => {
-                if (error) {
-                    return reject(error);
-                }
-
-                resolve(packages || {});
-            }
-        );
-    });
-
-const getPackageAccessTokens = packageIds =>
-    new Promise(resolve => {
-        log(
-            `Запрашиваю access tokens для ${packageIds.length} пакетов...`
-        );
-
-        user.getProductAccessToken(
-            [],
-            packageIds,
-            (
-                error,
-                appTokens,
-                packageTokens,
-                appDeniedTokens,
-                packageDeniedTokens
-            ) => {
-                if (error) {
-                    log(
-                        `Ошибка запроса access tokens: ${error.message}`
-                    );
-
-                    return resolve({
-                        tokens: {},
-                        denied: [...packageIds]
-                    });
-                }
-
-                const denied = Array.isArray(packageDeniedTokens)
-                    ? packageDeniedTokens.map(Number)
-                    : [];
-
-                const tokenCount = Object.keys(
-                    packageTokens || {}
-                ).length;
-
-                log(
-                    `Получено токенов: ${tokenCount}, отказано: ${denied.length}.`
-                );
-
-                if (denied.length) {
-                    log(
-                        `Steam отказал в токенах для пакетов: ` +
-                        denied.join(', ')
-                    );
-                }
-
-                resolve({
-                    tokens: packageTokens || {},
-                    denied
-                });
-            }
-        );
-    });
-
-const getProductInfoWithTokens = async packageIds => {
-    let packages = await getProductInfo(packageIds);
-
-    const missing = Object.entries(packages)
-        .filter(([, pkg]) => {
-            if (!pkg || pkg.invalid) {
-                return true;
-            }
-
-            const billingType = Number(
-                pkg.billingtype ?? pkg.billingType
-            );
-
-            return !Number.isFinite(billingType);
-        })
-        .map(([packageId]) => Number(packageId))
-        .filter(packageId => packageId > 0);
-
-    if (!missing.length) {
-        return {
-            packages,
-            denied: []
-        };
-    }
-
-    log(
-        `Для ${missing.length} пакетов нет данных, запрашиваю access tokens...`
+// Анонимный магазинный запрос: без токенов, без cookies, без входа.
+const storeFetch = async relativePath => {
+    const controller = new AbortController();
+    const timer = setTimeout(
+        () => controller.abort(),
+        STORE_REQUEST_TIMEOUT_MS
     );
 
-    const {
-        tokens,
-        denied
-    } = await getPackageAccessTokens(missing);
-
-    const tokenIds = Object.keys(tokens)
-        .map(Number)
-        .filter(tokenId => tokenId > 0);
-
-    if (tokenIds.length) {
-        log(
-            `Получено access tokens: ${tokenIds.length}, ` +
-            'повторяю getProductInfo...'
+    try {
+        const response = await fetch(
+            `https://store.steampowered.com${relativePath}`,
+            {
+                headers: {
+                    Accept: 'application/json',
+                    'User-Agent': 'Mozilla/5.0 (X11; FreeBSD amd64) promo_claim/1.0'
+                },
+                signal: controller.signal
+            }
         );
 
-        const repeated = await getProductInfo(tokenIds);
+        if (response.status === 404) {
+            return { status: 404 };
+        }
 
-        packages = {
-            ...packages,
-            ...repeated
+        if (response.status === 429) {
+            return { status: 429 };
+        }
+
+        if (!response.ok) {
+            return { status: response.status };
+        }
+
+        const body = await response.json();
+
+        return {
+            status: 200,
+            body
+        };
+    } catch (error) {
+        return {
+            status: 0,
+            error
+        };
+    } finally {
+        clearTimeout(timer);
+    }
+};
+
+const fetchPackageDetails = async subid => {
+    const result = await storeFetch(
+        `/api/packagedetails?packageids=${subid}` +
+        `&cc=${STORE_REGION}&l=${STORE_LANGUAGE}`
+    );
+
+    if (result.status !== 200) {
+        return {
+            ok: false,
+            status: result.status
         };
     }
 
+    const entry = result.body && result.body[subid];
+    const data = entry && entry.data;
+
+    if (!data) {
+        return {
+            ok: false,
+            status: 200,
+            noPage: true
+        };
+    }
+
+    const price = data.price || null;
+
+    const apps = (Array.isArray(data.apps) ? data.apps : [])
+        .map(item => ({
+            appid: Number(item.id),
+            name: (item.description || '').trim()
+        }))
+        .filter(item => item.appid > 0);
+
     return {
-        packages,
-        denied
+        ok: true,
+        name: data.name || '',
+        price,
+        apps,
+        // Промо со страничкой: обычная цена есть, сейчас ноль.
+        isPromo:
+            !!price &&
+            Number(price.final) === 0 &&
+            Number(price.initial) > 0
     };
+};
+
+const fetchAppDetails = async appid => {
+    const result = await storeFetch(
+        `/api/appdetails?appids=${appid}` +
+        `&cc=${STORE_REGION}&l=${STORE_LANGUAGE}`
+    );
+
+    if (result.status !== 200) {
+        return {
+            ok: false,
+            status: result.status
+        };
+    }
+
+    const entry = result.body && result.body[appid];
+    const data = entry && entry.data;
+
+    if (!data) {
+        return {
+            ok: false,
+            status: 200,
+            noData: true
+        };
+    }
+
+    const categories = Array.isArray(data.categories)
+        ? data.categories
+        : [];
+
+    return {
+        ok: true,
+        name: data.name || '',
+        type: data.type || '',
+        isFree: data.is_free === true,
+        packages: (Array.isArray(data.packages) ? data.packages : [])
+            .map(Number)
+            .filter(subid => subid > 0),
+        hasCards: categories.some(
+            category => Number(category.id) === CARDS_CATEGORY_ID
+        )
+    };
+};
+
+// Классификация PICS-очереди через магазинный API.
+// Возвращает map subid -> { name, apps } для промо со страничкой.
+const classifyQueue = async queue => {
+    const promos = new Map();
+    let checkedCount = 0;
+    let failures = 0;
+    let stoppedBy = null;
+
+    for (const subid of queue) {
+        if (checkedCount >= STORE_CHECK_LIMIT_PER_RUN) {
+            stoppedBy = `лимит ${STORE_CHECK_LIMIT_PER_RUN} проверок за прогон`;
+            break;
+        }
+
+        if (failures >= STORE_MAX_CONSECUTIVE_FAILURES) {
+            stoppedBy = `${STORE_MAX_CONSECUTIVE_FAILURES} ошибок подряд`;
+            break;
+        }
+
+        const detail = await fetchPackageDetails(subid);
+
+        if (detail.status === 429) {
+            log(
+                `Магазин вернул 429 на subid ${subid}; ` +
+                'останавливаю проверки до следующего прогона.'
+            );
+
+            stoppedBy = 'HTTP 429 от магазина';
+            state.pending.push(subid);
+            break;
+        }
+
+        if (
+            !detail.ok &&
+            (detail.status === 0 || detail.status >= 500)
+        ) {
+            failures += 1;
+            state.pending.push(subid);
+
+            await sleep(STORE_CHECK_PAUSE_MS);
+            continue;
+        }
+
+        failures = 0;
+        checkedCount += 1;
+
+        if (detail.ok && detail.isPromo && detail.apps.length) {
+            state.checked[subid] = {
+                checkedAt: new Date().toISOString(),
+                promo: true
+            };
+
+            promos.set(subid, detail);
+
+            log(
+                `Промо-пакет (PICS): sub ${subid} — ` +
+                `${detail.name || 'без названия'} ` +
+                `(${detail.apps.length} приложений).`
+            );
+        } else {
+            state.checked[subid] = {
+                checkedAt: new Date().toISOString(),
+                promo: false
+            };
+        }
+
+        await sleep(STORE_CHECK_PAUSE_MS);
+    }
+
+    state.pending = [...new Set(state.pending)].filter(
+        subid => Number.isInteger(subid) && subid > 0
+    );
+
+    if (stoppedBy) {
+        log(`PICS-классификация остановлена: ${stoppedBy}.`);
+    }
+
+    saveState();
+
+    return promos;
+};
+
+const extractSearchAppIds = html => {
+    const ids = new Set();
+    const pattern = /data-ds-appid="(\d+)"/g;
+    let match;
+
+    while ((match = pattern.exec(html)) !== null) {
+        const appid = Number(match[1]);
+
+        if (appid > 0) {
+            ids.add(appid);
+        }
+    }
+
+    return [...ids];
+};
+
+const scanStoreSpecials = async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(
+        () => controller.abort(),
+        STORE_REQUEST_TIMEOUT_MS
+    );
+
+    try {
+        const response = await fetch(
+            `https://store.steampowered.com${SEARCH_PATH}`,
+            {
+                headers: {
+                    Accept: 'text/html',
+                    'User-Agent': 'Mozilla/5.0 (X11; FreeBSD amd64) promo_claim/1.0'
+                },
+                signal: controller.signal
+            }
+        );
+
+        if (!response.ok) {
+            log(`Скан раздач: HTTP ${response.status} — пропускаю.`);
+            return [];
+        }
+
+        return extractSearchAppIds(await response.text());
+    } catch (error) {
+        log(`Скан раздач не удался: ${error.message}.`);
+        return [];
+    } finally {
+        clearTimeout(timer);
+    }
 };
 
 const addFreeLicense = subid =>
     new Promise(resolve => {
-        log(
-            `Пробую добавить промо-пакет через Store: subid ${subid}.`
-        );
-
         try {
             store.addFreeLicense(subid, error => {
                 if (error) {
-                    log(
-                        `addFreeLicense(${subid}) ошибка: ` +
-                        `${error.message || error}`
-                    );
-
-                    return resolve({
+                    resolve({
                         ok: false,
                         error
                     });
-                }
 
-                log(
-                    `addFreeLicense(${subid}) выполнен без ошибки.`
-                );
+                    return;
+                }
 
                 resolve({
                     ok: true
                 });
             });
         } catch (error) {
-            log(
-                `addFreeLicense(${subid}) исключение: ${error.message}`
-            );
-
             resolve({
                 ok: false,
                 error
@@ -551,10 +699,6 @@ const addFreeLicense = subid =>
 
 const requestFreeLicense = appid =>
     new Promise(resolve => {
-        log(
-            `Fallback requestFreeLicense для appid ${appid}.`
-        );
-
         try {
             user.requestFreeLicense(
                 [appid],
@@ -574,14 +718,10 @@ const requestFreeLicense = appid =>
                         ? packages
                         : [];
 
-                    const ok =
-                        grantedApps.length > 0 ||
-                        grantedPackages.length > 0;
-
                     resolve({
-                        ok,
-                        grantedApps,
-                        grantedPackages
+                        ok:
+                            grantedApps.length > 0 ||
+                            grantedPackages.length > 0
                     });
                 }
             );
@@ -593,137 +733,60 @@ const requestFreeLicense = appid =>
         }
     });
 
-const collectPromoCandidates = async packageIds => {
-    const freeApps = new Map();
-    const billingCounts = {};
-    const deniedPackages = [];
-    const debugPackages = [];
-
-    for (
-        let index = 0;
-        index < packageIds.length;
-        index += PRODUCT_INFO_CHUNK
-    ) {
-        if (exiting) {
-            break;
-        }
-
-        const chunk = packageIds.slice(
-            index,
-            index + PRODUCT_INFO_CHUNK
-        );
-
-        log(
-            `Проверяю пакеты ${chunk[0]}–${chunk[chunk.length - 1]} ` +
-            `(${chunk.length} шт.)...`
-        );
-
-        let result;
-
-        try {
-            result = await getProductInfoWithTokens(chunk);
-        } catch (error) {
-            log(
-                `Ошибка getProductInfo: ${error.message}; ` +
-                'пакеты чанка возвращены в очередь.'
-            );
-
-            state.pending.push(...chunk);
-            saveState();
-
-            continue;
-        }
-
-        const packages = result.packages || {};
-
-        deniedPackages.push(...result.denied);
-
-        for (const [rawSubid, pkg] of Object.entries(packages)) {
-            const subid = Number(rawSubid);
-
-            if (!subid || !pkg || pkg.invalid) {
-                continue;
-            }
-
-            const billingType = Number(
-                pkg.billingtype ?? pkg.billingType
-            );
-
-            billingCounts[billingType] =
-                (billingCounts[billingType] || 0) + 1;
-
-            if (billingType !== 0) {
-                continue;
-            }
-
-            const extended = pkg.extended || {};
-
-            const isPromotion =
-                Number(extended.freepromotion) === 1;
-
-            const appIds = (Array.isArray(pkg.appids) ? pkg.appids : [])
-                .map(Number)
-                .filter(appid => appid > 0);
-
-            if (debugPackages.length < 10) {
-                debugPackages.push({
-                    subid,
-                    isPromotion,
-                    appIds,
-                    expiryTime: extended.expirytime,
-                    dontGrantIfAppIdOwned:
-                        extended.dontgrantifappidowned
-                });
-            }
-
-            if (!isPromotion) {
-                continue;
-            }
-
-            for (const appid of appIds) {
-                if (!freeApps.has(appid)) {
-                    freeApps.set(appid, subid);
-                }
-            }
-        }
-
-        if (debugPackages.length) {
-            log('Отладка billingtype=0 пакетов:');
-
-            for (const item of debugPackages) {
-                log(
-                    `  sub=${item.subid}, promo=${item.isPromotion}, ` +
-                    `apps=${item.appIds.join(',') || 'нет'}, ` +
-                    `expiry=${item.expiryTime || 'нет'}, ` +
-                    `dontGrantIfOwned=${item.dontGrantIfAppIdOwned || 'нет'}`
-                );
-            }
-        }
-
-        if (index + PRODUCT_INFO_CHUNK < packageIds.length) {
-            await sleep(CHUNK_PAUSE_MS);
-        }
-    }
-
-    // Пакеты, которым Steam отказал в токене,
-    // не являются доступными промо-кандидатами.
-    state.pending = state.pending.filter(
-        subid => !deniedPackages.includes(subid)
+// Активация кандидата: перебор пакетов через addFreeLicense
+// (платные Steam отклоняет сам, попытка безопасна), затем fallback.
+//
+// Терминальный вердикт: если ни один пакет не выдан и среди отказов был
+// явный «Не удалось добавить этот продукт» — наиболее вероятная причина
+// в том, что Steam не может выдать лицензию вовсе (DLC требует базовую
+// игру и т. п.). Повторы результат не изменят: помечаем candidate.terminal.
+// Одиночный отказ платного саба при живом промо-сабе сюда не попадает —
+// промо-саб выдал бы лицензию раньше.
+const claimCandidate = async candidate => {
+    const attempts = candidate.subs.slice(
+        0,
+        CLAIM_SUB_ATTEMPTS_LIMIT
     );
 
-    for (const subid of deniedPackages) {
-        state.denied[subid] = {
-            deniedAt: new Date().toISOString()
-        };
+    let sawRefusal = false;
+
+    for (const subid of attempts) {
+        if (exiting) {
+            return null;
+        }
+
+        const result = await addFreeLicense(subid);
+
+        if (result.ok) {
+            return {
+                method: 'store',
+                subid
+            };
+        }
+
+        const message = String(
+            (result.error && result.error.message) || ''
+        );
+
+        if (
+            /не удалось добавить|cannot be added/i.test(message)
+        ) {
+            sawRefusal = true;
+        }
+
+        log(
+            `sub ${subid} не выдан: ` +
+            `${message || 'отказ'}.`
+        );
+
+        await sleep(CLAIM_PAUSE_MS / 5);
     }
 
-    saveState();
+    if (sawRefusal) {
+        candidate.terminal = true;
+    }
 
-    return {
-        freeApps,
-        billingCounts,
-        deniedPackages
-    };
+    return null;
 };
 
 const run = async () => {
@@ -736,14 +799,14 @@ const run = async () => {
         `В снимке библиотеки appid: ${owned.size}.`
     );
 
-    let pending = [...new Set(state.pending)]
+    const queued = [...new Set(state.pending)]
         .filter(subid =>
             Number.isInteger(subid) && subid > 0
         );
 
-    if (pending.length) {
+    if (queued.length) {
         log(
-            `В очереди с прошлого запуска: ${pending.length} пакетов.`
+            `В PICS-очереди с прошлого запуска: ${queued.length} пакетов.`
         );
     }
 
@@ -783,79 +846,194 @@ const run = async () => {
         );
     }
 
-    pending = [
-        ...pending,
-        ...changedPackageIds
-    ];
+    let queue = [...new Set([...queued, ...changedPackageIds])];
 
-    pending = [...new Set(pending)];
-
-    if (pending.length > MAX_PENDING_PER_RUN) {
+    if (queue.length > MAX_PENDING_PER_RUN) {
         log(
-            `Очередь слишком большая: ${pending.length}. ` +
+            `Очередь слишком большая: ${queue.length}. ` +
             `Обрабатываю первые ${MAX_PENDING_PER_RUN}.`
         );
 
-        state.pending = pending.slice(MAX_PENDING_PER_RUN);
-        pending = pending.slice(0, MAX_PENDING_PER_RUN);
-    } else {
-        state.pending = [];
+        queue = queue.slice(0, MAX_PENDING_PER_RUN);
     }
-
-    saveState();
-
-    if (!pending.length) {
-        state.since = currentChangeNumber;
-        state.lastRun = Date.now();
-        saveState();
-
-        finish('Новых пакетов для проверки нет.');
-        return;
-    }
-
-    const {
-        freeApps,
-        billingCounts,
-        deniedPackages
-    } = await collectPromoCandidates(pending);
-
-    const billingSummary = Object.entries(billingCounts)
-        .sort((a, b) => b[1] - a[1])
-        .slice(0, 8)
-        .map(([billingType, count]) => `${billingType}: ${count}`)
-        .join(', ');
-
-    log(
-        `Найдено appid в promo-пакетах: ${freeApps.size}. ` +
-        `Распределение billingtype: ${billingSummary || 'нет данных'}.`
-    );
 
     const now = Date.now();
 
-    const candidates = [...freeApps.keys()]
-        .filter(appid => !owned.has(appid))
-        .filter(appid => {
+    const freshChecked = new Set(
+        Object.entries(state.checked)
+            .filter(([, info]) => {
+                const checkedAt = Date.parse(info.checkedAt);
+
+                return (
+                    Number.isFinite(checkedAt) &&
+                    now - checkedAt < CHECKED_TTL_MS
+                );
+            })
+            .map(([subid]) => Number(subid))
+    );
+
+    const toCheck = queue
+        .filter(subid => !freshChecked.has(subid))
+        .slice(0, STORE_CHECK_LIMIT_PER_RUN);
+
+    const remainder = queue.filter(
+        subid => !toCheck.includes(subid)
+    );
+
+    state.pending = remainder;
+
+    const seenAppIds = new Set();
+    const claimedAppIds = new Set(
+        Object.keys(state.claimed).map(Number)
+    );
+
+    let candidates = [];
+
+    // Источник 1: PICS-дельта → промо-пакеты со страничкой.
+    if (toCheck.length) {
+        log(
+            `Классифицирую через магазинный API: ${toCheck.length} пакетов ` +
+            `(лимит ${STORE_CHECK_LIMIT_PER_RUN}).`
+        );
+
+        const promos = await classifyQueue(toCheck);
+
+        for (const [subid, detail] of promos) {
+            for (const app of detail.apps) {
+                if (owned.has(app.appid)) {
+                    continue;
+                }
+
+                if (claimedAppIds.has(app.appid)) {
+                    continue;
+                }
+
+                const retry = state.retry[app.appid];
+
+                if (retry && now < retry.nextAttemptAt) {
+                    continue;
+                }
+
+                if (seenAppIds.has(app.appid)) {
+                    continue;
+                }
+
+                seenAppIds.add(app.appid);
+
+                candidates.push({
+                    appid: app.appid,
+                    name:
+                        app.name ||
+                        names.get(app.appid) ||
+                        'без названия',
+                    subs: [subid],
+                    source: 'pics'
+                });
+            }
+        }
+
+        log(
+            `Кандидатов из PICS-дельты: ${candidates.length}.`
+        );
+    }
+
+    // Источник 2: скан действующих раздач через поиск магазина.
+    if (searchEnabled) {
+        log(
+            `Скан раздач магазина (maxprice=free, specials): ` +
+            `до ${SEARCH_APPS_LIMIT} приложений...`
+        );
+
+        const searchAppIds = (await scanStoreSpecials())
+            .slice(0, SEARCH_APPS_LIMIT);
+
+        for (const appid of searchAppIds) {
+            if (exiting) {
+                break;
+            }
+
+            if (
+                owned.has(appid) ||
+                claimedAppIds.has(appid) ||
+                seenAppIds.has(appid)
+            ) {
+                continue;
+            }
+
             const retry = state.retry[appid];
 
-            return !retry || now >= retry.nextAttemptAt;
-        });
+            if (retry && now < retry.nextAttemptAt) {
+                continue;
+            }
+
+            const info = await fetchAppDetails(appid);
+
+            if (
+                !info.ok ||
+                !info.isFree ||
+                !info.packages.length
+            ) {
+                await sleep(SEARCH_PAUSE_MS);
+                continue;
+            }
+
+            seenAppIds.add(appid);
+
+            candidates.push({
+                appid,
+                name: info.name || 'без названия',
+                subs: info.packages,
+                source: 'search'
+            });
+
+            log(
+                `Раздача из поиска: appid ${appid} — ` +
+                `${info.name}, пакетов: ${info.packages.length}.`
+            );
+
+            await sleep(SEARCH_PAUSE_MS);
+        }
+    }
 
     log(
         `Кандидатов после фильтра библиотеки и retry: ${candidates.length}.`
     );
 
-    candidates.slice(0, 15).forEach(appid => {
-        const subid = freeApps.get(appid);
+    // Опциональный фильтр «только карточные игры».
+    if (claimCardsOnly && candidates.length) {
+        const cardsCheck = candidates.slice(
+            0,
+            CARDS_CHECK_LIMIT_PER_RUN
+        );
+
+        const withCards = [];
+
+        for (const candidate of cardsCheck) {
+            const info = await fetchAppDetails(candidate.appid);
+
+            if (info.ok && info.hasCards) {
+                withCards.push({
+                    ...candidate,
+                    name: info.name || candidate.name
+                });
+            } else {
+                log(
+                    `appid ${candidate.appid}: карточек нет ` +
+                    `(или не удалось проверить) — пропущен.`
+                );
+            }
+
+            await sleep(STORE_CHECK_PAUSE_MS);
+        }
+
+        candidates = withCards;
 
         log(
-            `  appid ${appid} — ` +
-            `${names.get(appid) || '(нет названия в снимке)'} — ` +
-            `subid ${subid}`
+            `После фильтра карточек осталось кандидатов: ${candidates.length}.`
         );
-    });
+    }
 
     let addedCount = 0;
-    const claimedAppIds = new Set();
 
     if (candidates.length) {
         await waitForWebSession();
@@ -869,83 +1047,87 @@ const run = async () => {
             );
         }
 
-        for (const appid of toClaim) {
+        for (const candidate of toClaim) {
             if (exiting) {
                 break;
             }
 
-            const subid = freeApps.get(appid);
+            log(
+                `Активирую: appid ${candidate.appid} — ` +
+                `${candidate.name} (источник: ${candidate.source}).`
+            );
 
-            const promoResult = await addFreeLicense(subid);
+            const claimed = await claimCandidate(candidate);
 
-            if (promoResult.ok) {
+            if (claimed) {
                 addedCount += 1;
-                claimedAppIds.add(appid);
 
-                state.claimed[appid] = {
-                    subid,
-                    method: 'store',
+                state.claimed[candidate.appid] = {
+                    subid: claimed.subid,
+                    method: claimed.method,
+                    source: candidate.source,
                     claimedAt: new Date().toISOString()
                 };
 
-                delete state.retry[appid];
+                delete state.retry[candidate.appid];
 
                 log(
-                    `Добавлено через Store: appid ${appid}, ` +
-                    `subid ${subid}, ` +
-                    `${names.get(appid) || 'без названия'}.`
+                    `Добавлено: appid ${candidate.appid}, ` +
+                    `${candidate.name}, subid ${claimed.subid}.`
                 );
-
-                saveState();
-                await sleep(CLAIM_PAUSE_MS);
-                continue;
-            }
-
-            const fallbackResult = await requestFreeLicense(appid);
-
-            if (fallbackResult.ok) {
-                addedCount += 1;
-                claimedAppIds.add(appid);
-
-                state.claimed[appid] = {
-                    subid,
-                    method: 'requestFreeLicense',
-                    claimedAt: new Date().toISOString()
-                };
-
-                delete state.retry[appid];
+            } else if (candidate.terminal) {
+                delete state.retry[candidate.appid];
 
                 log(
-                    `Добавлено через requestFreeLicense: appid ${appid}, ` +
-                    `${names.get(appid) || 'без названия'}.`
+                    `appid ${candidate.appid} (${candidate.name}): ` +
+                    'Steam не выдаёт лицензию — частая причина: DLC требует ' +
+                    'базовую игру. Повторов не будет.'
                 );
-
-                saveState();
             } else {
-                const retry = state.retry[appid] || {
-                    attempts: 0,
-                    lastAttemptAt: 0
-                };
+                const fallbackResult =
+                    await requestFreeLicense(candidate.appid);
 
-                retry.attempts += 1;
-                retry.lastAttemptAt = now;
-                retry.nextAttemptAt =
-                    now + RETRY_DELAY_MS;
+                if (fallbackResult.ok) {
+                    addedCount += 1;
 
-                state.retry[appid] = retry;
+                    state.claimed[candidate.appid] = {
+                        method: 'requestFreeLicense',
+                        source: candidate.source,
+                        claimedAt: new Date().toISOString()
+                    };
 
-                log(
-                    `Не удалось добавить appid ${appid}: ` +
-                    `попытка ${retry.attempts}/${MAX_RETRY_ATTEMPTS}.`
-                );
+                    delete state.retry[candidate.appid];
 
-                if (retry.attempts >= MAX_RETRY_ATTEMPTS) {
                     log(
-                        `appid ${appid} больше не будет повторяться ` +
-                        'до ручной очистки state.retry.'
+                        `Добавлено через requestFreeLicense: ` +
+                        `appid ${candidate.appid}, ${candidate.name}.`
+                    );
+                } else {
+                    const retry = state.retry[candidate.appid] || {
+                        attempts: 0,
+                        lastAttemptAt: 0
+                    };
+
+                    retry.attempts += 1;
+                    retry.lastAttemptAt = now;
+                    retry.nextAttemptAt = now + RETRY_DELAY_MS;
+
+                    state.retry[candidate.appid] = retry;
+
+                    log(
+                        `Не удалось добавить appid ${candidate.appid} ` +
+                        `(${candidate.name}): попытка ` +
+                        `${retry.attempts}/${MAX_RETRY_ATTEMPTS}.`
                     );
 
-                    delete state.retry[appid];
+                    if (retry.attempts >= MAX_RETRY_ATTEMPTS) {
+                        log(
+                            `appid ${candidate.appid} больше не будет ` +
+                            'повторяться до ручной очистки state.retry.'
+                        );
+
+                        delete state.retry[candidate.appid];
+                    }
                 }
             }
 
@@ -960,14 +1142,9 @@ const run = async () => {
         );
     } else if (candidates.length) {
         log('За этот прогон ничего не добавлено.');
-    } else if (deniedPackages.length) {
-        log(
-            `Steam отказал в доступе к ${deniedPackages.length} пакетам; ` +
-            'они исключены из очереди.'
-        );
     } else {
         log(
-            'Подходящих новых промо-пакетов не найдено.'
+            'Подходящих новых бесплатных раздач не найдено.'
         );
     }
 
