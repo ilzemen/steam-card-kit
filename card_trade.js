@@ -3,16 +3,18 @@
 
 // card_trade.js — обмен дублирующихся карточек Steam с ботами-партнёрами
 // (1:1 same-set: отдаю дубль, получаю карту того же набора; количество
-// карт с обеих сторон всегда одинаково). Версия 9.4.
+// карт с обеих сторон всегда одинаково). Версия 9.5.
 //
-// Отличия от 9.3:
-//   1. Партнёры в config.tradePartners: steamid64, Trade URL с токеном
-//      или объект {id, token}; плюс необязательная карта config.tradeTokens.
-//   2. Недрузья без токена пропускаются ДО загрузки инвентаря (свежий
-//      снимок не тратится, ошибки (15) нет). Токен передаётся в offer.
-//   3. Фольга — отдельный «набор» ("<игра> [FOIL]"): обычная карта на
-//      фольгу и обратно больше не меняется.
-//   4. Ошибка (15) (AccessDenied) — отступление партнёра на 2 часа.
+// Отличия от 9.4:
+//   1. Уведомления в Telegram И в MAX (config.maxToken + maxUserId/maxChatId).
+//      Сертификаты Минцифры для MAX берутся из config.maxCaFile (по умолчанию
+//      /usr/local/etc/ssl/certs/russian_trusted_bundle_max2.pem, если есть).
+//   2. Сбой одного канала уведомлений не мешает другому и работе скрипта.
+//
+// Партнёры в config.tradePartners: steamid64, Trade URL с токеном или
+// объект {id, token}; плюс необязательная карта config.tradeTokens.
+// Недрузья без токена пропускаются до загрузки инвентаря. Фольга —
+// отдельный набор. Ошибка (15) — отступление партнёра на 2 часа.
 //
 // Запуск: node card_trade.js
 // Замок от параллельного запуска: data/card_trade.lock.
@@ -21,17 +23,28 @@ const fs = require('fs');
 const path = require('path');
 const readline = require('readline');
 const https = require('https');
+const tls = require('tls');
 const SteamUser = require('steam-user');
 const TradeOfferManager = require('steam-tradeoffer-manager');
 
 const DIR = __dirname;
 const DATA = path.join(DIR, 'data');
-const TOKEN_FILE = path.join(DATA, 'refresh_token');
+const TOKEN_FILE = path.join(DATA, 'token_card_trade.txt');
+const SHARED_TOKEN_FILE = path.join(DATA, 'refresh_token');
+
+// Свой токен на скрипт: общий refresh token вызывал замену
+// сессий (eresult 34) при одновременных входах. При первом
+// запуске копируем общий токен, дальше у каждого свой.
+if (!fs.existsSync(TOKEN_FILE) && fs.existsSync(SHARED_TOKEN_FILE)) {
+    fs.copyFileSync(SHARED_TOKEN_FILE, TOKEN_FILE);
+}
 const STATE_FILE = path.join(DATA, 'card_trade_state.json');
 const POLL_FILE = path.join(DATA, 'trade_polldata.json');
 const CACHE_DIR = path.join(DATA, 'partner_cache');
 const COOLDOWN_FILE = path.join(DATA, 'partner_cooldown.json');
 const GLOBAL_429_FILE = path.join(DATA, 'http_429_until.json');
+
+const DEFAULT_MAX_CA_FILE = '/usr/local/etc/ssl/certs/russian_trusted_bundle_max2.pem';
 
 const APPID = 753;
 const CONTEXT = 6;
@@ -135,8 +148,10 @@ const stateName = s =>
     (TradeOfferManager.ETradeOfferState &&
         TradeOfferManager.ETradeOfferState[s]) || String(s);
 
-// Уведомление в Telegram (если заданы telegramToken и telegramChatId).
-const notify = async text => {
+// --- Уведомления: Telegram и MAX -------------------------------------------
+
+// Telegram (если заданы telegramToken и telegramChatId).
+const notifyTelegram = async text => {
     if (!config.telegramToken || !config.telegramChatId) return;
 
     const url =
@@ -144,19 +159,94 @@ const notify = async text => {
         `?chat_id=${encodeURIComponent(config.telegramChatId)}` +
         `&text=${encodeURIComponent(text)}`;
 
-    try {
-        await new Promise((res, rej) => {
-            const req = https.get(url, r => {
-                r.resume();
-                r.statusCode === 200 ? res() : rej(new Error('HTTP ' + r.statusCode));
-            });
-
-            req.setTimeout(15000, () => req.destroy(new Error('таймаут Telegram')));
-            req.on('error', rej);
+    await new Promise((res, rej) => {
+        const req = https.get(url, r => {
+            r.resume();
+            r.statusCode === 200 ? res() : rej(new Error('HTTP ' + r.statusCode));
         });
+
+        req.setTimeout(15000, () => req.destroy(new Error('таймаут')));
+        req.on('error', rej);
+    });
+};
+
+// Сертификаты для MAX: встроенные корни Node + бандл Минцифры.
+const maxCaList = () => {
+    const file = config.maxCaFile || DEFAULT_MAX_CA_FILE;
+
+    try {
+        if (fs.existsSync(file)) {
+            return [...tls.rootCertificates, fs.readFileSync(file, 'utf8')];
+        }
     } catch (e) {
-        console.warn(`Уведомление не доставлено: ${e.message}`);
+        console.warn(`Не удалось прочитать файл сертификатов ${file}: ${e.message}`);
     }
+
+    return undefined;
+};
+
+// MAX (если заданы maxToken и maxUserId либо maxChatId).
+// POST /messages, токен — в заголовке Authorization без префикса.
+const notifyMax = async text => {
+    if (!config.maxToken || !(config.maxUserId || config.maxChatId)) return;
+
+    const host = String(config.maxApiHost || 'platform-api2.max.ru');
+
+    const query = config.maxChatId
+        ? `chat_id=${encodeURIComponent(config.maxChatId)}`
+        : `user_id=${encodeURIComponent(config.maxUserId)}`;
+
+    const body = JSON.stringify({ text: String(text).slice(0, 4000) });
+    const ca = maxCaList();
+
+    await new Promise((res, rej) => {
+        const req = https.request({
+            host,
+            path: `/messages?${query}`,
+            method: 'POST',
+            ca,
+            headers: {
+                'Authorization': String(config.maxToken),
+                'Content-Type': 'application/json',
+                'Content-Length': Buffer.byteLength(body)
+            }
+        }, r => {
+            let resp = '';
+
+            r.on('data', d => resp += d);
+            r.on('end', () => {
+                if (r.statusCode === 200) return res();
+
+                rej(new Error(`HTTP ${r.statusCode} ${resp.slice(0, 200)}`));
+            });
+        });
+
+        req.setTimeout(15000, () => req.destroy(new Error('таймаут')));
+        req.on('error', rej);
+        req.write(body);
+        req.end();
+    });
+};
+
+// Оба канала независимо: сбой одного не мешает другому.
+const notify = async text => {
+    const jobs = [
+        ['Telegram', notifyTelegram(text)],
+        ['MAX', notifyMax(text)]
+    ];
+
+    const results = await Promise.allSettled(jobs.map(j => j[1]));
+
+    results.forEach((r, i) => {
+        if (r.status === 'rejected') {
+            const err = r.reason || {};
+
+            console.warn(
+                `Уведомление (${jobs[i][0]}) не доставлено: ` +
+                `${err.code ? err.code + ' ' : ''}${err.message || err}`
+            );
+        }
+    });
 };
 
 // --- Разбор списка партнёров ----------------------------------------------
@@ -219,7 +309,7 @@ const buildPartners = () => {
 };
 
 const user = new SteamUser({
-    dataDirectory: DATA,
+    dataDirectory: path.join(DATA, 'card_trade'),
     renewRefreshTokens: true
 });
 
@@ -331,6 +421,13 @@ user.on('playingState', blocked => {
 });
 
 user.on('error', err => {
+    if (err.eresult === 34) {
+        // LogonSessionReplaced: выкинул другой вход. После патча
+        // machineID это должно исчезнуть; если случилось — выходим
+        // чисто, следующий запуск по крону продолжит работу.
+        console.log('Сессию Steam заменил другой вход; выходим чисто.');
+        process.exit(0);
+    }
     console.error(`Ошибка: ${err.message} | eresult: ${err.eresult}`);
 
     if (fs.existsSync(TOKEN_FILE) && err.eresult === 5) {
@@ -942,7 +1039,7 @@ const run = async () => {
 
     if (!config.identitySecret) {
         log('identitySecret в config.json не задан — подтверждения вручную ' +
-            '(либо Telegram-уведомление, если заданы ключи).');
+            '(либо уведомление в Telegram/MAX, если заданы ключи).');
     }
 
     const globalUntil = getGlobal429Until();
@@ -1098,7 +1195,7 @@ const run = async () => {
         log(`Отправлено offer: ${sentCount}. ` +
             (config.identitySecret
                 ? 'Автоподтверждение активно.'
-                : 'Подтверждение — в мобильном приложении (или по Telegram-уведомлению).'));
+                : 'Подтверждение — в мобильном приложении (или по уведомлению в Telegram/MAX).'));
     } else if (candidates) {
         log('Offer отправить не удалось.');
     } else {

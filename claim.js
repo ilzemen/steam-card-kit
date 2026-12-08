@@ -8,7 +8,15 @@ const SteamUser = require('steam-user');
 
 const DIR = __dirname;
 const DATA = path.join(DIR, 'data');
-const TOKEN_FILE = path.join(DATA, 'refresh_token');
+const TOKEN_FILE = path.join(DATA, 'token_claim.txt');
+const SHARED_TOKEN_FILE = path.join(DATA, 'refresh_token');
+
+// Свой токен на скрипт: общий refresh token вызывал замену
+// сессий (eresult 34) при одновременных входах. При первом
+// запуске копируем общий токен, дальше у каждого свой.
+if (!fs.existsSync(TOKEN_FILE) && fs.existsSync(SHARED_TOKEN_FILE)) {
+    fs.copyFileSync(SHARED_TOKEN_FILE, TOKEN_FILE);
+}
 const SEEN_FILE = path.join(DATA, 'seen.json');
 const CHANGE_FILE = path.join(DATA, 'changenumber.json');
 const APPS_FILE = path.join(DIR, 'apps.txt');
@@ -46,7 +54,7 @@ let usedToken = fs.existsSync(TOKEN_FILE);
 
 // ВАЖНО: enablePicsCache не включаем — он вызывал длительное зависание.
 const user = new SteamUser({
-    dataDirectory: DATA,
+    dataDirectory: path.join(DATA, 'claim'),
     renewRefreshTokens: true
 });
 

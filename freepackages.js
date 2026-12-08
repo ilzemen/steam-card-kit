@@ -36,6 +36,10 @@
 // (kill -9, обрыв SSH) удаляется автоматически — ручная зачистка
 // не нужна; блокируется только живой свежий прогон.
 //
+// dataDirectory у скрипта собственный (data/freepackages): уникальный
+// machineID исключает LogonSessionReplaced при параллельных запусках
+// catchup/promo_claim на том же аккаунте.
+//
 // Запуск: node freepackages.js
 
 const fs = require('fs');
@@ -46,7 +50,18 @@ const SteamStore = require('steamstore');
 
 const DIR = __dirname;
 const DATA = path.join(DIR, 'data');
-const TOKEN_FILE = path.join(DATA, 'refresh_token');
+// Собственная папка steam-user: уникальный machineID, чтобы сессия
+// не конфликтовала с catchup/promo_claim на том же аккаунте.
+const USER_DATA = path.join(DATA, 'freepackages');
+const TOKEN_FILE = path.join(DATA, 'token_freepackages.txt');
+const SHARED_TOKEN_FILE = path.join(DATA, 'refresh_token');
+
+// Свой токен на скрипт: общий refresh token вызывал замену
+// сессий (eresult 34) при одновременных входах. При первом
+// запуске копируем общий токен, дальше у каждого свой.
+if (!fs.existsSync(TOKEN_FILE) && fs.existsSync(SHARED_TOKEN_FILE)) {
+    fs.copyFileSync(SHARED_TOKEN_FILE, TOKEN_FILE);
+}
 const STATE_FILE = path.join(DATA, 'freepackages_state.json');
 const LOCK_FILE = path.join(DATA, 'freepackages.lock');
 
@@ -89,6 +104,10 @@ const LIST_FILE = config.freePackagesListFile ||
 
 if (!fs.existsSync(DATA)) {
     fs.mkdirSync(DATA, { recursive: true });
+}
+
+if (!fs.existsSync(USER_DATA)) {
+    fs.mkdirSync(USER_DATA, { recursive: true });
 }
 
 // Lock с проверкой живости процесса: блокирует только живой свежий
@@ -191,7 +210,7 @@ const log = message =>
 // а appinfo-каталог не запрашивается вовсе — краш steam-user на
 // пакетах с null-буфером становится недостижим.
 const user = new SteamUser({
-    dataDirectory: DATA,
+    dataDirectory: USER_DATA,
     renewRefreshTokens: true
 });
 
@@ -361,6 +380,14 @@ const finish = message => {
 };
 
 user.on('error', error => {
+    if (error.eresult === 34) {
+        // LogonSessionReplaced: нас выкинул другой вход в тот же
+        // аккаунт. HTTP-сессия (cookies) жива — продолжаем прогон.
+        log('Сессию Steam заменил другой вход; продолжаю по web cookies.');
+
+        return;
+    }
+
     console.error(
         `Ошибка steam-user: ${error.message} | eresult: ${error.eresult}`
     );

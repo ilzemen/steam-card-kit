@@ -26,6 +26,16 @@
 // никогда (документация Steamworks), скрипт строит библиотеку.
 //
 // Состояние: data/promo_state.json
+//
+// dataDirectory у скрипта собственный (data/promo): уникальный machineID
+// исключает LogonSessionReplaced при параллельных запусках catchup/
+// freepackages на том же аккаунте. При eresult 34 (если сессию всё же
+// заменили) прогон продолжается по web-cookies.
+//
+// Lock: в файл пишется PID; при следующем запуске процесс под ним
+// проверяется через process.kill(pid, 0). Lock от мёртвого процесса
+// (kill -9, обрыв SSH) удаляется автоматически.
+//
 // Запуск: node promo_claim.js
 
 const fs = require('fs');
@@ -36,13 +46,24 @@ const SteamStore = require('steamstore');
 
 const DIR = __dirname;
 const DATA = path.join(DIR, 'data');
-const TOKEN_FILE = path.join(DATA, 'refresh_token');
+// Собственная папка steam-user: уникальный machineID, чтобы сессия
+// не конфликтовала с catchup/freepackages на том же аккаунте.
+const USER_DATA = path.join(DATA, 'promo');
+const TOKEN_FILE = path.join(DATA, 'token_promo_claim.txt');
+const SHARED_TOKEN_FILE = path.join(DATA, 'refresh_token');
+
+// Свой токен на скрипт: общий refresh token вызывал замену
+// сессий (eresult 34) при одновременных входах. При первом
+// запуске копируем общий токен, дальше у каждого свой.
+if (!fs.existsSync(TOKEN_FILE) && fs.existsSync(SHARED_TOKEN_FILE)) {
+    fs.copyFileSync(SHARED_TOKEN_FILE, TOKEN_FILE);
+}
 const OWNED_FILE = path.join(DIR, 'all_owned_apps.txt');
 const STATE_FILE = path.join(DATA, 'promo_state.json');
 const LOCK_FILE = path.join(DATA, 'promo_claim.lock');
 
 const MAX_PENDING_PER_RUN = 12000;
-const STORE_CHECK_LIMIT_PER_RUN = 250;
+const STORE_CHECK_LIMIT_PER_RUN = 1000;
 const STORE_CHECK_PAUSE_MS = 1800;
 const STORE_REQUEST_TIMEOUT_MS = 20000;
 const STORE_MAX_CONSECUTIVE_FAILURES = 10;
@@ -90,20 +111,54 @@ if (!fs.existsSync(DATA)) {
     fs.mkdirSync(DATA, { recursive: true });
 }
 
+if (!fs.existsSync(USER_DATA)) {
+    fs.mkdirSync(USER_DATA, { recursive: true });
+}
+
+// Lock с проверкой живости процесса: блокирует только живой свежий
+// прогон; lock от умершего процесса удаляется без ручного вмешательства.
+let lockAlive = false;
+
 if (fs.existsSync(LOCK_FILE)) {
+    const lockPid = Number(
+        fs.readFileSync(LOCK_FILE, 'utf8').trim()
+    );
+
+    if (Number.isInteger(lockPid) && lockPid > 0) {
+        try {
+            process.kill(lockPid, 0);
+            lockAlive = true;
+        } catch (error) {
+            // ESRCH — процесса нет, lock мёртв; EPERM — процесс есть,
+            // но не наш, на всякий случай считаем живым.
+            lockAlive = error.code === 'EPERM';
+        }
+    }
+}
+
+if (lockAlive) {
     const lockAge = Date.now() - fs.statSync(LOCK_FILE).mtimeMs;
 
     if (lockAge < LOCK_FRESH_MS) {
         console.log(
-            'promo_claim уже запущен: свежий lock-файл. Выходим.'
+            'promo_claim уже запущен: живой lock-файл. Выходим.'
         );
 
         process.exit(0);
     }
 
     console.log(
-        'Lock устарел; предыдущий запуск считается аварийно завершённым.'
+        'Lock указывает на живой процесс, но старше часа — ' +
+        'вероятно, PID переиспользован. Продолжаю.'
     );
+} else if (fs.existsSync(LOCK_FILE)) {
+    console.log('Lock от мёртвого процесса — удаляю и продолжаю.');
+
+    try {
+        fs.unlinkSync(LOCK_FILE);
+    } catch {
+        // Не критично.
+    }
 }
 
 fs.writeFileSync(LOCK_FILE, String(process.pid));
@@ -214,8 +269,11 @@ const loadOwnedSnapshot = () => {
     };
 };
 
+// Сессия без pics-кэша: собственная папка steam-user даёт уникальный
+// machineID — Steam не считает запуск «тем же клиентом» и не гасит
+// сессии других скриптов конвейера.
 const user = new SteamUser({
-    dataDirectory: DATA,
+    dataDirectory: USER_DATA,
     renewRefreshTokens: true
 });
 
@@ -308,6 +366,14 @@ const finish = message => {
 };
 
 user.on('error', error => {
+    if (error.eresult === 34) {
+        // LogonSessionReplaced: нас выкинул другой вход в тот же
+        // аккаунт. HTTP-сессия (cookies) жива — продолжаем прогон.
+        log('Сессию Steam заменил другой вход; продолжаю по web cookies.');
+
+        return;
+    }
+
     console.error(
         `Ошибка steam-user: ${error.message} | eresult: ${error.eresult}`
     );

@@ -14,7 +14,15 @@ const SteamUser = require('steam-user');
 
 const DIR = __dirname;
 const DATA = path.join(DIR, 'data');
-const TOKEN_FILE = path.join(DATA, 'refresh_token');
+const TOKEN_FILE = path.join(DATA, 'token_owned_export.txt');
+const SHARED_TOKEN_FILE = path.join(DATA, 'refresh_token');
+
+// Свой токен на скрипт: общий refresh token вызывал замену
+// сессий (eresult 34) при одновременных входах. При первом
+// запуске копируем общий токен, дальше у каждого свой.
+if (!fs.existsSync(TOKEN_FILE) && fs.existsSync(SHARED_TOKEN_FILE)) {
+    fs.copyFileSync(SHARED_TOKEN_FILE, TOKEN_FILE);
+}
 const OUT_FILE = path.join(DIR, 'all_owned_apps.txt');
 
 const config = JSON.parse(
@@ -27,7 +35,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 // PICS cache не включаем — он вызывал длительное зависание.
 const user = new SteamUser({
-    dataDirectory: DATA,
+    dataDirectory: path.join(DATA, 'owned_export'),
     renewRefreshTokens: true
 });
 

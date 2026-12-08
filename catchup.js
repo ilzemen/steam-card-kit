@@ -4,6 +4,17 @@
 // Догонялка: активирует бесплатные пакеты из package_list.txt.
 // Один запуск = проверка партии до 2000 пакетов и до 50 активаций.
 // Демки и уже имеющиеся в библиотеке игры не активируются.
+//
+// dataDirectory у скрипта собственный (data/catchup): уникальный machineID
+// исключает LogonSessionReplaced при параллельных запусках freepackages/
+// promo_claim на том же аккаунте. При eresult 34 (если сессию всё же
+// заменили) скрипт завершается чисто — прогресс сохранён в catchup.json.
+//
+// Lock: в файл пишется PID; при следующем запуске процесс под ним
+// проверяется через process.kill(pid, 0). Lock от мёртвого процесса
+// (kill -9, обрыв SSH) удаляется автоматически.
+//
+// ВАЖНО: enablePicsCache не включаем — он вызывал длительное зависание.
 
 const fs = require('fs');
 const path = require('path');
@@ -13,17 +24,82 @@ const https = require('https');
 
 const DIR = __dirname;
 const DATA = path.join(DIR, 'data');
-const TOKEN_FILE = path.join(DATA, 'refresh_token');
+// Собственная папка steam-user: уникальный machineID, чтобы сессия
+// не конфликтовала с freepackages/promo_claim на том же аккаунте.
+const USER_DATA = path.join(DATA, 'catchup');
+const TOKEN_FILE = path.join(DATA, 'token_catchup.txt');
+const SHARED_TOKEN_FILE = path.join(DATA, 'refresh_token');
+
+// Свой токен на скрипт: общий refresh token вызывал замену
+// сессий (eresult 34) при одновременных входах. При первом
+// запуске копируем общий токен, дальше у каждого свой.
+if (!fs.existsSync(TOKEN_FILE) && fs.existsSync(SHARED_TOKEN_FILE)) {
+    fs.copyFileSync(SHARED_TOKEN_FILE, TOKEN_FILE);
+}
 const SEEN_FILE = path.join(DATA, 'seen.json');
 const LIST_FILE = path.join(DIR, 'package_list.txt');
 const CATCHUP_FILE = path.join(DATA, 'catchup.json');
 const OWNED_FILE = path.join(DIR, 'all_owned_apps.txt');
+const LOCK_FILE = path.join(DATA, 'catchup.lock');
+const LOCK_FRESH_MS = 2 * 60 * 60 * 1000;
 
 const config = JSON.parse(
     fs.readFileSync(path.join(DIR, 'config.json'), 'utf8')
 );
 
 if (!fs.existsSync(DATA)) fs.mkdirSync(DATA);
+if (!fs.existsSync(USER_DATA)) fs.mkdirSync(USER_DATA, { recursive: true });
+
+// Lock с проверкой живости процесса: блокирует только живой свежий
+// прогон; lock от умершего процесса удаляется без ручного вмешательства.
+let lockAlive = false;
+
+if (fs.existsSync(LOCK_FILE)) {
+    const lockPid = Number(fs.readFileSync(LOCK_FILE, 'utf8').trim());
+
+    if (Number.isInteger(lockPid) && lockPid > 0) {
+        try {
+            process.kill(lockPid, 0);
+            lockAlive = true;
+        } catch (error) {
+            // ESRCH — процесса нет, lock мёртв; EPERM — процесс есть,
+            // но не наш, на всякий случай считаем живым.
+            lockAlive = error.code === 'EPERM';
+        }
+    }
+}
+
+if (lockAlive) {
+    const lockAge = Date.now() - fs.statSync(LOCK_FILE).mtimeMs;
+
+    if (lockAge < LOCK_FRESH_MS) {
+        console.log('catchup уже запущен: живой lock. Выходим.');
+        process.exit(0);
+    }
+
+    console.log(
+        'Lock указывает на живой процесс, но старше 2 часов — ' +
+        'вероятно, PID переиспользован. Продолжаю.'
+    );
+} else if (fs.existsSync(LOCK_FILE)) {
+    console.log('Lock от мёртвого процесса — удаляю и продолжаю.');
+
+    try {
+        fs.unlinkSync(LOCK_FILE);
+    } catch {
+        // Не критично.
+    }
+}
+
+fs.writeFileSync(LOCK_FILE, String(process.pid));
+
+process.on('exit', () => {
+    try {
+        fs.unlinkSync(LOCK_FILE);
+    } catch {
+        // Уже удалён.
+    }
+});
 
 const readJSON = (f, def) => {
     try {
@@ -47,9 +123,8 @@ const progress = readJSON(CATCHUP_FILE, {
 
 const doneSet = new Set(progress.done);
 
-// ВАЖНО: enablePicsCache не включаем — он вызывал длительное зависание.
 const user = new SteamUser({
-    dataDirectory: DATA,
+    dataDirectory: USER_DATA,
     renewRefreshTokens: true
 });
 
@@ -279,6 +354,20 @@ user.on('steamGuard', async (domain, callback, lastCodeWrong) => {
 });
 
 user.on('error', err => {
+    // LogonSessionReplaced: сессию забрал другой вход в тот же аккаунт.
+    // Прогон catchup целиком сидит на сокете сессии (getProductInfo,
+    // requestFreeLicense), продолжить по cookies нельзя — завершаемся
+    // чисто: токен не трогаем, прогресс в catchup.json сохранён,
+    // следующий запуск продолжит с того же места.
+    if (err.eresult === 34) {
+        console.log(
+            'Сессию Steam заменил другой вход; завершаюсь — ' +
+            'прогресс сохранён, продолжит следующий запуск.'
+        );
+
+        process.exit(0);
+    }
+
     console.error(
         'Ошибка:',
         err.message,

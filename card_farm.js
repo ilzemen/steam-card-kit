@@ -58,7 +58,15 @@ const SteamUser = require('steam-user');
 
 const DIR = __dirname;
 const DATA = path.join(DIR, 'data');
-const TOKEN_FILE = path.join(DATA, 'refresh_token');
+const TOKEN_FILE = path.join(DATA, 'token_card_farm.txt');
+const SHARED_TOKEN_FILE = path.join(DATA, 'refresh_token');
+
+// Свой токен на скрипт: общий refresh token вызывал замену
+// сессий (eresult 34) при одновременных входах. При первом
+// запуске копируем общий токен, дальше у каждого свой.
+if (!fs.existsSync(TOKEN_FILE) && fs.existsSync(SHARED_TOKEN_FILE)) {
+    fs.copyFileSync(SHARED_TOKEN_FILE, TOKEN_FILE);
+}
 const OWNED_FILE = path.join(DIR, 'all_owned_apps.txt');
 const CARDS_FILE = path.join(DATA, 'marketable_apps.json');
 const STATE_FILE = path.join(DATA, 'cards_state.json');
@@ -257,6 +265,13 @@ const apiGet = async pathname => {
 
 // Значки аккаунта. 403 — громкая подсказка про ключ.
 const getBadges = async () => {
+    // Потеря сессии: steamID сбрасывается в null, и .toString()
+    // падал с "Cannot read properties of null". Теперь это чистая
+    // ошибка сессии — её обработает переподключение в main().
+    if (!user.steamID) {
+        throw new Error('Сессия потеряна (steamID недоступен)');
+    }
+
     let data;
 
     try {
@@ -392,7 +407,7 @@ const loadCardSet = async () => {
 
 // PICS cache не включаем — он вызывал длительное зависание.
 const user = new SteamUser({
-    dataDirectory: DATA,
+    dataDirectory: path.join(DATA, 'card_farm'),
     renewRefreshTokens: true
 });
 
@@ -443,6 +458,13 @@ user.on('playingState', (blockedFlag, playingAppIds) => {
 });
 
 user.on('error', err => {
+    if (err.eresult === 34) {
+        // LogonSessionReplaced: выкинул другой вход. После патча
+        // machineID это должно исчезнуть; если случилось — выходим
+        // чисто, следующий запуск по крону продолжит работу.
+        console.log('Сессию Steam заменил другой вход; выходим чисто.');
+        process.exit(0);
+    }
     console.error(
         'Ошибка:',
         err.message,
@@ -722,6 +744,8 @@ const sessionMain = async (resolve, myGen) => {
             try {
                 badges = await getBadges();
             } catch (e) {
+                if (/Сессия потеряна/.test(e.message)) throw e;
+
                 console.error(
                     `Ошибка пересчёта значков (${e.message}) — продолжаю посев.`
                 );
