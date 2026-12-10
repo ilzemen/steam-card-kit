@@ -53,7 +53,7 @@ Example schedule (root crontab, adjust paths; on FreeBSD cron has an empty PATH,
     10 8,12,16,20 * * /usr/local/bin/node /path/to/steam-card-kit/card_trade.js   >> /path/to/steam-card-kit/card_trade.log   2>&1
     5 11 * * *        /usr/local/bin/node /path/to/steam-card-kit/catchup.js      >> /path/to/steam-card-kit/catchup.log      2>&1
     0 12 * * 1        /usr/local/bin/node /path/to/steam-card-kit/owned_export.js >> /path/to/steam-card-kit/owned_export.log 2>&1
-    35 0-9,11-18,20-21,23 * * * /usr/local/bin/node /path/to/steam-card-kit/freepackages.js >> /path/to/steam-card-kit/freepackages.log 2>&1
+    35 7-9,11-18,20-21,23 * * * /usr/local/bin/node /path/to/steam-card-kit/freepackages.js >> /path/to/steam-card-kit/freepackages.log 2>&1
 
 
 The farm runs nightly at 00:00 and stops itself at 06:30. owned_export is deliberately scheduled outside the farm window (a separate login in the same account kicks the farm session with LogonSessionReplaced). card_trade uses a lock file, so parallel launches are safe.
