@@ -1,7 +1,15 @@
 #!/usr/bin/env node
 'use strict';
 
-// card_farm.js — фарм карточек Steam на headless-сервере. Версия 6.1.
+// card_farm.js — фарм карточек Steam на headless-сервере. Версия 6.2.
+//
+// Отличия от версии 6.1:
+//   F2P-фильтр до посева: кандидат проверяется анонимным appdetails
+//   (is_free); бесплатные игры (Pox Nora, EverQuest II и т. п.) карточек
+//   без внутриигровых покупок на $9 не дропают — посев 2 часа впустую.
+//   Результат кэшируется в state.f2p (навсегда) и state.f2pChecked
+//   (платные, чтобы не переспрашивать); при сбое сети решение
+//   не кэшируется — страховкой остаётся механизм «застрявших».
 //
 // Отличия от версии 6:
 //   1. Счётчик поколений сессий: после сбоев соединения старая сессия
@@ -150,6 +158,8 @@ const state = readJSON(STATE_FILE, {});
 
 state.seeded = state.seeded || {};
 state.stuck = state.stuck || {};
+state.f2p = state.f2p || {};        // подтверждённые is_free=true
+state.f2pChecked = state.f2pChecked || {}; // подтверждённые платные
 
 const saveState = () => writeJSON(STATE_FILE, state);
 
@@ -262,6 +272,48 @@ const apiGet = async pathname => {
 
     throw lastErr;
 };
+
+// Бесплатность приложения: анонимный appdetails (поле is_free,
+// язык и регион на него не влияют). true/false — надёжный ответ,
+// null — ответ не получен (сеть, 429, кривой JSON): решение НЕ
+// кэшируется, при следующем посеве проверка повторится.
+const checkIsFree = appid => new Promise(resolve => {
+    const url =
+        `https://store.steampowered.com/api/appdetails?appids=${appid}` +
+        `&cc=ru&l=russian`;
+
+    const req = https.get(url, r => {
+        if (r.statusCode !== 200) {
+            r.resume();
+            return resolve(null);
+        }
+
+        let body = '';
+
+        r.on('data', d => body += d);
+        r.on('end', () => {
+            try {
+                const data = JSON.parse(body);
+                const info = data && data[String(appid)];
+
+                if (!info || !info.success || !info.data) {
+                    return resolve(null);
+                }
+
+                resolve(info.data.is_free === true);
+            } catch {
+                resolve(null);
+            }
+        });
+    });
+
+    req.setTimeout(20000, () => {
+        req.destroy();
+        resolve(null);
+    });
+
+    req.on('error', () => resolve(null));
+});
 
 // Значки аккаунта. 403 — громкая подсказка про ключ.
 const getBadges = async () => {
@@ -705,6 +757,7 @@ const sessionMain = async (resolve, myGen) => {
                 owned.has(id) &&
                 !badged.has(id) &&
                 !state.stuck[id] &&
+                !state.f2p[id] &&
                 (!state.seeded[id] || now - state.seeded[id] > SEED_RETRY_MS))
             .sort((a, b) => a - b);
 
@@ -723,6 +776,37 @@ const sessionMain = async (resolve, myGen) => {
 
         for (const id of candidates) {
             if (outOfTime() || blocked || exiting || stale()) break;
+
+            // F2P-фильтр: бесплатным играм карточки без покупок в Steam
+            // не дропают — посев бессмыслен, игру в чёрный список и
+            // берём следующего кандидата. Платные кэшируются
+            // (state.f2pChecked), чтобы не проверять повторно.
+            if (state.f2p[id]) {
+                continue;
+            }
+
+            if (!state.f2pChecked[id]) {
+                const isFree = await checkIsFree(id);
+
+                if (isFree === true) {
+                    state.f2p[id] = Date.now();
+                    saveState();
+
+                    console.log(
+                        `F2P: ${id} — ${nameOf(names, id)} бесплатна, ` +
+                        'карточек не даёт — в чёрный список.'
+                    );
+
+                    continue;
+                }
+
+                if (isFree === false) {
+                    state.f2pChecked[id] = Date.now();
+                    saveState();
+                }
+                // isFree === null: сбой сети — не кэшируем, посев
+                // идёт как раньше; страховка — «застрявшие» (STUCK_POLLS).
+            }
 
             user.gamesPlayed([id]);
 

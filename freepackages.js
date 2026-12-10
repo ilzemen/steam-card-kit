@@ -315,13 +315,27 @@ user.on('licenses', licenses => {
 });
 
 user.on('webSession', (sessionid, cookies) => {
-    webSessionCookies = cookies;
+    // Фиксируем язык магазина: ответы addFreeLicense приходят на языке
+    // аккаунта, а классификация отказов (isTerminalError) опирается на
+    // формулировки. Убираем родную куку Steam_Language и ставим русскую —
+    // шаблоны классификатора работают на любом сервере. Страховка,
+    // если кука где-то не применилась (прокси, кэш), — английские
+    // дублёры в isTerminalError.
+    const sessionCookies = (Array.isArray(cookies) ? cookies : [])
+        .filter(cookie => !/^Steam_Language=/i.test(cookie));
+
+    sessionCookies.push(
+        'Steam_Language=russian; Path=/; ' +
+        'Domain=store.steampowered.com; Secure'
+    );
+
+    webSessionCookies = sessionCookies;
 
     try {
         if (typeof store.setCookies === 'function') {
-            store.setCookies(cookies);
+            store.setCookies(sessionCookies);
         } else if (typeof store.setCookie === 'function') {
-            (cookies || []).forEach(cookie => store.setCookie(cookie));
+            sessionCookies.forEach(cookie => store.setCookie(cookie));
         }
     } catch (error) {
         console.warn(
@@ -613,7 +627,7 @@ const addFreeLicense = subid =>
     });
 
 const isTerminalError = message =>
-    /cannot be added|не удалось добавить|must first|requires ownership|not available in your region/i
+    /cannot be added|не удалось добавить|there was a problem adding this product|must first|requires ownership|not available in your region/i
         .test(message || '');
 
 const isOwnedLike = message =>

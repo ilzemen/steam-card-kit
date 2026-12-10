@@ -295,17 +295,31 @@ user.on('refreshToken', token => {
 });
 
 user.on('webSession', (sessionid, cookies) => {
-    webSessionCookies = cookies;
+    // Фиксируем язык магазина: ответы addFreeLicense приходят на языке
+    // аккаунта, а терминальная классификация в claimCandidate опирается
+    // на формулировки. Убираем родную куку Steam_Language и ставим
+    // русскую — шаблоны работают на любом сервере. Страховка, если
+    // кука не применилась (прокси, кэш), — английский дублёр в
+    // регулярном выражении отказов.
+    const sessionCookies = (Array.isArray(cookies) ? cookies : [])
+        .filter(cookie => !/^Steam_Language=/i.test(cookie));
+
+    sessionCookies.push(
+        'Steam_Language=russian; Path=/; ' +
+        'Domain=store.steampowered.com; Secure'
+    );
+
+    webSessionCookies = sessionCookies;
 
     log(
-        `Web session получена: cookies=${Array.isArray(cookies) ? cookies.length : 0}.`
+        `Web session получена: cookies=${sessionCookies.length}.`
     );
 
     try {
         if (typeof store.setCookies === 'function') {
-            store.setCookies(cookies);
+            store.setCookies(sessionCookies);
         } else if (typeof store.setCookie === 'function') {
-            (cookies || []).forEach(cookie =>
+            sessionCookies.forEach(cookie =>
                 store.setCookie(cookie)
             );
         }
@@ -806,6 +820,9 @@ const requestFreeLicense = appid =>
 // явный «Не удалось добавить этот продукт» — наиболее вероятная причина
 // в том, что Steam не может выдать лицензию вовсе (DLC требует базовую
 // игру и т. п.). Повторы результат не изменят: помечаем candidate.terminal.
+// Язык ответов фиксирован кукой Steam_Language (см. webSession выше),
+// а английский дублёр в регулярном выражении — страховка на случай,
+// если кука где-то не применилась.
 // Одиночный отказ платного саба при живом промо-сабе сюда не попадает —
 // промо-саб выдал бы лицензию раньше.
 const claimCandidate = async candidate => {
@@ -835,7 +852,7 @@ const claimCandidate = async candidate => {
         );
 
         if (
-            /не удалось добавить|cannot be added/i.test(message)
+            /не удалось добавить|cannot be added|there was a problem adding this product/i.test(message)
         ) {
             sawRefusal = true;
         }
