@@ -52,7 +52,7 @@ Example schedule (root crontab, adjust paths; on FreeBSD cron has an empty PATH,
     0 10,19,22 * * *  /usr/local/bin/node /path/to/steam-card-kit/promo_claim.js  >> /path/to/steam-card-kit/promo_claim.log  2>&1
     10 8,12,16,20 * * /usr/local/bin/node /path/to/steam-card-kit/card_trade.js   >> /path/to/steam-card-kit/card_trade.log   2>&1
     5 11 * * *        /usr/local/bin/node /path/to/steam-card-kit/catchup.js      >> /path/to/steam-card-kit/catchup.log      2>&1
-    0 12 * * 1        /usr/local/bin/node /path/to/steam-card-kit/owned_export.js >> /path/to/steam-card-kit/owned_export.log 2>&1
+    30 9 * * 1        /usr/local/bin/node /path/to/steam-card-kit/owned_export.js >> /path/to/steam-card-kit/owned_export.log 2>&1
     35 7-9,11-18,20-21,23 * * * /usr/local/bin/node /path/to/steam-card-kit/freepackages.js >> /path/to/steam-card-kit/freepackages.log 2>&1
 
 
