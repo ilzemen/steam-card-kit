@@ -5,6 +5,8 @@
 // Собирает appid из лицензий аккаунта напрямую, БЕЗ PICS cache.
 // После входа ждёт список лицензий (приходит асинхронно после loggedOn).
 // Если список не пришёл — завершается с ошибкой и НЕ трогает файл.
+// При eresult 34 (сессию заменил другой скрипт конвейера) и сетевых
+// сбоях посреди прогона — переподключение до 3 попыток вместо выхода.
 // Запуск: node owned_export.js
 
 const fs = require('fs');
@@ -244,6 +246,78 @@ user.on('steamGuard', async (domain, callback, lastCodeWrong) => {
     ));
 });
 
+// Переподключение: при eresult 34 (сессию заменил другой скрипт
+// конвейера) и сетевых сбоях посреди прогона — не умирать, а переждать
+// и зайти повторно по своему токену. all_owned_apps.txt пишется одной
+// записью в самом конце, прерванный прогон его не трогает, поэтому
+// переподключение безопасно в любой точке прогона.
+const MAX_RECONNECTS = 3;
+const RECONNECT_WAIT_MS = 60 * 1000;
+
+let reconnectAttempts = 0;
+let reconnecting = false;
+let runId = 0;
+
+// Вход: токен — молча, иначе пароль в терминале (используется и при
+// первом запуске, и при переподключении).
+const logOn = () => {
+    if (fs.existsSync(TOKEN_FILE)) {
+        console.log('Вхожу по сохранённому refresh token...');
+
+        user.logOn({
+            refreshToken: fs.readFileSync(TOKEN_FILE, 'utf8').trim()
+        });
+    } else if (process.stdin.isTTY) {
+        console.log(`Вход в аккаунт ${config.username}`);
+
+        askCode('Пароль Steam: ').then(password =>
+            user.logOn({
+                accountName: config.username,
+                password
+            })
+        );
+    } else {
+        console.error(
+            'Токена нет, а запуск без терминала — ввести пароль некому. Запустите node owned_export.js вручную.'
+        );
+
+        process.exit(1);
+    }
+};
+
+const scheduleReconnect = async reason => {
+    if (reconnecting) return;
+
+    reconnecting = true;
+    reconnectAttempts += 1;
+
+    if (reconnectAttempts > MAX_RECONNECTS) {
+        console.error(
+            `Переподключений исчерпано (${MAX_RECONNECTS}). ` +
+            'Существующий all_owned_apps.txt не тронут.'
+        );
+
+        user.logOff();
+        process.exit(1);
+    }
+
+    console.log(
+        `${reason} Пауза ${RECONNECT_WAIT_MS / 1000} с, ` +
+        `повторный вход (попытка ${reconnectAttempts}/${MAX_RECONNECTS}).`
+    );
+
+    await sleep(RECONNECT_WAIT_MS);
+
+    try {
+        user.logOff();
+    } catch {
+        // Уже отключён.
+    }
+
+    reconnecting = false;
+    logOn();
+};
+
 user.on('error', err => {
     console.error(
         'Ошибка:',
@@ -263,10 +337,21 @@ user.on('error', err => {
         );
     }
 
+    if (err.eresult === 34) {
+        scheduleReconnect('Сессию заменил другой вход (eresult 34).');
+
+        return;
+    }
+
     process.exit(1);
 });
 
 user.on('loggedOn', async () => {
+    // Поколение прогона: у каждого входа свой номер. Затухающий промис
+    // старого прогона (таймаут pinfo после замены сессии) не должен
+    // запускать ещё одно переподключение поверх нового входа.
+    const myRun = ++runId;
+
     try {
         console.log('Вход выполнен.');
         console.log('Жду список лицензий от Steam...');
@@ -338,34 +423,26 @@ user.on('loggedOn', async () => {
         user.logOff();
         process.exit(0);
     } catch (err) {
+        if (reconnecting || myRun !== runId) {
+            // Прогон уже остановлен переподключением (или это затухающий
+            // промис старого прогона) — перезапуск сделает новый loggedOn.
+            return;
+        }
+
         console.error('Не удалось:', err.message);
-        process.exit(1);
+
+        const text = String((err && err.message) || '');
+
+        if (
+            err.eresult === 34 ||
+            /timeout|таймаут|ETIMEDOUT|ECONNRESET|EPIPE|ECONNREFUSED|NotLoggedOn|NoConnection|сессия/i.test(text)
+        ) {
+            scheduleReconnect('Сбой соединения во время прогона.');
+        } else {
+            process.exit(1);
+        }
     }
 });
 
-// Вход: токен — молча, иначе пароль в терминале
-if (fs.existsSync(TOKEN_FILE)) {
-    console.log('Вхожу по сохранённому refresh token...');
-
-    user.logOn({
-        refreshToken: fs.readFileSync(
-            TOKEN_FILE,
-            'utf8'
-        ).trim()
-    });
-} else if (process.stdin.isTTY) {
-    console.log(`Вход в аккаунт ${config.username}`);
-
-    askCode('Пароль Steam: ').then(password =>
-        user.logOn({
-            accountName: config.username,
-            password
-        })
-    );
-} else {
-    console.error(
-        'Токена нет, а запуск без терминала — ввести пароль некому. Запустите node owned_export.js вручную.'
-    );
-
-    process.exit(1);
-}
+// Первый вход: токен — молча, иначе пароль в терминале.
+logOn();
