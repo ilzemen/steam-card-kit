@@ -25,9 +25,7 @@
 // по умолчанию выключен — лицензии Free to Keep карточки не дропают
 // никогда (документация Steamworks), скрипт строит библиотеку.
 //
-// Состояние: data/promo_state.json. В state.terminal хранятся постоянные
-// вердикты ("Steam не выдаёт лицензию") — такие кандидаты не возвращаются
-// ни в одном из последующих прогонов, пока запись не удалить вручную.
+// Состояние: data/promo_state.json
 //
 // dataDirectory у скрипта собственный (data/promo): уникальный machineID
 // исключает LogonSessionReplaced при параллельных запусках catchup/
@@ -214,6 +212,10 @@ state.pending = Array.isArray(state.pending)
 state.retry = state.retry || {};
 state.claimed = state.claimed || {};
 state.checked = state.checked || {};
+
+// Терминальные вердикты (персистентные): Steam не выдаст лицензию ни при
+// каких повторах — DLC без базовой игры и т. п. Уважается обоими
+// источниками кандидатов; удаляется только вручную.
 state.terminal = state.terminal || {};
 
 const saveState = () => writeJSON(STATE_FILE, state);

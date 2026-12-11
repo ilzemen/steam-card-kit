@@ -3,14 +3,13 @@
 
 // card_farm.js — фарм карточек Steam на headless-сервере. Версия 6.3.
 //
-// Отличия от версии 6.2:
-//   Посев только по ПЛАТНЫМ лицензиям: бесплатные (промо, активации
-//   бесплатных пакетов, F2P) карточки не дропают никогда — правило
-//   Steam/ASF FAQ. Карта subid -> appids кэшируется в
-//   data/licenses_map.json и дополняется по мере новых лицензий.
-//   Посев ограничен остановом: короткий хвост сессии не сжигается —
-//   посев, который не дотягивает до среднего времени первого дропа,
-//   не начинается. После каждого посева в лог пишется playtime.
+// Отличия от версии 6.3:
+//   Посев только по платным лицензиям (карта лицензий, licenses_map.json):
+//   бесплатные лицензии карточек не дропают никогда (ASF FAQ, Steamworks
+//   Free to Keep) — ночные часы больше не тратятся на промо/F2P/freepackage
+//   игры. «Бывшие платные» с платной лицензией дропают независимо от
+//   is_free в магазине. Плюс кап посева по останову (сессия закрывается
+//   сама к 6:30) и лог playtime после каждого посева.
 //
 // Отличия от версии 6.1:
 //   F2P-фильтр до посева: кандидат проверяется анонимным appdetails
@@ -173,13 +172,12 @@ state.f2pChecked = state.f2pChecked || {}; // подтверждённые пл�
 
 const saveState = () => writeJSON(STATE_FILE, state);
 
-// --- Платные лицензии -------------------------------------------------------
+// --- Лицензии: платные против бесплатных ------------------------------------
+
 // Бесплатные лицензии (промо, активации бесплатных пакетов, F2P) карточки
-// не дропают никогда. Посев играет только игры с платной лицензией и БЕЗ
-// бесплатной (двойную снимают через Steam Support — тогда paid=true
-// останется, free уйдёт вместе с лицензией). Карта subid -> {pm, apps}
-// кэшируется и дополняется по мере новых лицензий; тяжёлый запрос
-// getProductInfo выполняется один раз за всю жизнь кэша.
+// не дропают никогда. Посев играет только игры с платной лицензией и без
+// бесплатной. Карта subid -> {pm, apps} кэшируется и пополняется по мере
+// новых лицензий; getProductInfo запрашивается только для новых пакетов.
 const FREE_PAYMENT_METHODS = new Set([0, 5, 130]); // None, Complimentary, Free
 
 const licNum = value => {
@@ -214,7 +212,6 @@ let licenseMap = readJSON(LICENSE_MAP_FILE, {});
 const pinfoPkgs = packages => new Promise((res, rej) =>
     user.getProductInfo([], packages, (err, apps, pkgs) => {
         if (err) return rej(err);
-
         res(pkgs || {});
     })
 );
@@ -255,8 +252,8 @@ const ensureLicenseMap = async () => {
 
             for (const subid of batch) {
                 const obj = pkgs[subid] || pkgs[String(subid)];
-                const src = (obj && (obj.packageinfo || obj)) || null;
-                const ids = (src && (src.appids ?? src.appIds)) || null;
+                const info = (obj && (obj.packageinfo || obj)) || null;
+                const ids = (info && (info.appids ?? info.appIds)) || null;
 
                 if (Array.isArray(ids)) {
                     pkgToApps[subid] = ids
@@ -302,7 +299,7 @@ const ensureLicenseMap = async () => {
 
     return new Set(
         [...status]
-            .filter(([, e]) => e.paid && !e.free)
+            .filter(([, entry]) => entry.paid && !entry.free)
             .map(([id]) => id)
     );
 };
@@ -351,6 +348,7 @@ const getPlaytime = appid => new Promise(resolve => {
 
     req.on('error', () => resolve(null));
 });
+
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -831,7 +829,11 @@ const sessionMain = async (resolve, myGen) => {
         console.log(`Из них в вашей библиотеке: ${ownedCards}.`);
     }
 
+    // Посев только по платным лицензиям: бесплатные лицензии карточек
+    // не дропают никогда. Карта строится один раз и кэшируется; платная =
+    // есть лицензия с платным payment_method и нет бесплатной на этот appid.
     let paidApps = null;
+    let seedCapped = false;
 
     try {
         for (let i = 0; i < 50 && !(user.licenses || []).length; i++) {
@@ -970,7 +972,6 @@ const sessionMain = async (resolve, myGen) => {
                 paidApps.has(id) &&
                 !badged.has(id) &&
                 !state.stuck[id] &&
-                !state.f2p[id] &&
                 (!state.seeded[id] || now - state.seeded[id] > SEED_RETRY_MS))
             .sort((a, b) => a - b);
 
@@ -990,48 +991,22 @@ const sessionMain = async (resolve, myGen) => {
         for (const id of candidates) {
             if (outOfTime() || blocked || exiting || stale()) break;
 
-            // F2P-фильтр: бесплатным играм карточки без покупок в Steam
-            // не дропают — посев бессмыслен, игру в чёрный список и
-            // берём следующего кандидата. Платные кэшируются
-            // (state.f2pChecked), чтобы не проверять повторно.
-            if (state.f2p[id]) {
-                continue;
-            }
-
-            if (!state.f2pChecked[id]) {
-                const isFree = await checkIsFree(id);
-
-                if (isFree === true) {
-                    state.f2p[id] = Date.now();
-                    saveState();
-
-                    console.log(
-                        `F2P: ${id} — ${nameOf(names, id)} бесплатна, ` +
-                        'карточек не даёт — в чёрный список.'
-                    );
-
-                    continue;
-                }
-
-                if (isFree === false) {
-                    state.f2pChecked[id] = Date.now();
-                    saveState();
-                }
-                // isFree === null: сбой сети — не кэшируем, посев
-                // идёт как раньше; страховка — «застрявшие» (STUCK_POLLS).
-            }
+            // Платность решает карта лицензий (ensureLicenseMap):
+            // бесплатные лицензии карточек не дропают никогда, а
+            // «бывшие платные» с платной лицензией дропают независимо
+            // от is_free в магазине. Старый F2P-фильтр по магазину удалён.
 
             const remainingMs = Math.min(
                 stopAt,
                 startedAt + MAX_RUNTIME_MS
             ) - Date.now();
-            const playMs = Math.min(
-                SEED_PLAY_MS,
-                remainingMs - 2 * 60 * 1000
-            );
+
+            const playMs = Math.min(SEED_PLAY_MS, remainingMs - 2 * 60 * 1000);
 
             if (playMs < 30 * 60 * 1000) {
-                console.log(`До останова меньше часа — посев ${id} не начинаю.`);
+                console.log('До останова меньше часа — посев завершён.');
+
+                seedCapped = true;
 
                 break;
             }
@@ -1089,7 +1064,9 @@ const sessionMain = async (resolve, myGen) => {
         return seeded;
     };
 
-    while (!outOfTime() && !blocked && !exiting && !stale()) {
+    while (
+        !outOfTime() && !blocked && !exiting && !stale() && !seedCapped
+    ) {
         const badges = await getBadges();
         const farms = badges.farms.filter(f => !state.stuck[f.appid]);
 
