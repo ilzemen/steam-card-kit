@@ -25,7 +25,9 @@
 // по умолчанию выключен — лицензии Free to Keep карточки не дропают
 // никогда (документация Steamworks), скрипт строит библиотеку.
 //
-// Состояние: data/promo_state.json
+// Состояние: data/promo_state.json. В state.terminal хранятся постоянные
+// вердикты ("Steam не выдаёт лицензию") — такие кандидаты не возвращаются
+// ни в одном из последующих прогонов, пока запись не удалить вручную.
 //
 // dataDirectory у скрипта собственный (data/promo): уникальный machineID
 // исключает LogonSessionReplaced при параллельных запусках catchup/
@@ -212,6 +214,7 @@ state.pending = Array.isArray(state.pending)
 state.retry = state.retry || {};
 state.claimed = state.claimed || {};
 state.checked = state.checked || {};
+state.terminal = state.terminal || {};
 
 const saveState = () => writeJSON(STATE_FILE, state);
 
@@ -991,6 +994,10 @@ const run = async () => {
                     continue;
                 }
 
+                if (state.terminal[app.appid]) {
+                    continue;
+                }
+
                 const retry = state.retry[app.appid];
 
                 if (retry && now < retry.nextAttemptAt) {
@@ -1046,6 +1053,10 @@ const run = async () => {
             const retry = state.retry[appid];
 
             if (retry && now < retry.nextAttemptAt) {
+                continue;
+            }
+
+            if (state.terminal[appid]) {
                 continue;
             }
 
@@ -1160,6 +1171,13 @@ const run = async () => {
                 );
             } else if (candidate.terminal) {
                 delete state.retry[candidate.appid];
+
+                state.terminal[candidate.appid] = {
+                    at: new Date().toISOString(),
+                    note: 'Steam не выдаёт лицензию (вероятно, DLC без базовой игры)'
+                };
+
+                saveState();
 
                 log(
                     `appid ${candidate.appid} (${candidate.name}): ` +

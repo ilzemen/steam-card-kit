@@ -1,7 +1,16 @@
 #!/usr/bin/env node
 'use strict';
 
-// card_farm.js — фарм карточек Steam на headless-сервере. Версия 6.2.
+// card_farm.js — фарм карточек Steam на headless-сервере. Версия 6.3.
+//
+// Отличия от версии 6.2:
+//   Посев только по ПЛАТНЫМ лицензиям: бесплатные (промо, активации
+//   бесплатных пакетов, F2P) карточки не дропают никогда — правило
+//   Steam/ASF FAQ. Карта subid -> appids кэшируется в
+//   data/licenses_map.json и дополняется по мере новых лицензий.
+//   Посев ограничен остановом: короткий хвост сессии не сжигается —
+//   посев, который не дотягивает до среднего времени первого дропа,
+//   не начинается. После каждого посева в лог пишется playtime.
 //
 // Отличия от версии 6.1:
 //   F2P-фильтр до посева: кандидат проверяется анонимным appdetails
@@ -78,6 +87,7 @@ if (!fs.existsSync(TOKEN_FILE) && fs.existsSync(SHARED_TOKEN_FILE)) {
 const OWNED_FILE = path.join(DIR, 'all_owned_apps.txt');
 const CARDS_FILE = path.join(DATA, 'marketable_apps.json');
 const STATE_FILE = path.join(DATA, 'cards_state.json');
+const LICENSE_MAP_FILE = path.join(DATA, 'licenses_map.json');
 
 const CARDS_URL =
     'https://raw.githubusercontent.com/Citrinate/Steam-MarketableApps/' +
@@ -162,6 +172,185 @@ state.f2p = state.f2p || {};        // подтверждённые is_free=true
 state.f2pChecked = state.f2pChecked || {}; // подтверждённые платные
 
 const saveState = () => writeJSON(STATE_FILE, state);
+
+// --- Платные лицензии -------------------------------------------------------
+// Бесплатные лицензии (промо, активации бесплатных пакетов, F2P) карточки
+// не дропают никогда. Посев играет только игры с платной лицензией и БЕЗ
+// бесплатной (двойную снимают через Steam Support — тогда paid=true
+// останется, free уйдёт вместе с лицензией). Карта subid -> {pm, apps}
+// кэшируется и дополняется по мере новых лицензий; тяжёлый запрос
+// getProductInfo выполняется один раз за всю жизнь кэша.
+const FREE_PAYMENT_METHODS = new Set([0, 5, 130]); // None, Complimentary, Free
+
+const licNum = value => {
+    if (value === null || value === undefined) return NaN;
+    if (typeof value === 'number') return value;
+    if (typeof value.toNumber === 'function') return value.toNumber();
+    return Number(value);
+};
+
+const licPackageId = item => {
+    if (!item || typeof item !== 'object') return NaN;
+
+    const direct = licNum(item.package_id ?? item.packageID ?? item.package);
+
+    if (Number.isInteger(direct) && direct > 0) return direct;
+
+    if (item.license && typeof item.license === 'object') {
+        const nested = licNum(
+            item.license.package_id ??
+            item.license.packageID ??
+            item.license.package
+        );
+
+        if (Number.isInteger(nested) && nested > 0) return nested;
+    }
+
+    return NaN;
+};
+
+let licenseMap = readJSON(LICENSE_MAP_FILE, {});
+
+const pinfoPkgs = packages => new Promise((res, rej) =>
+    user.getProductInfo([], packages, (err, apps, pkgs) => {
+        if (err) return rej(err);
+
+        res(pkgs || {});
+    })
+);
+
+// Платные игры: есть платная лицензия и НЕТ бесплатной.
+const ensureLicenseMap = async () => {
+    if (!user.steamID) {
+        throw new Error('Сессия потеряна (steamID недоступен)');
+    }
+
+    const licenses = user.licenses || [];
+
+    if (!licenses.length) throw new Error('Steam не прислал список лицензий');
+
+    for (const item of licenses) {
+        const subid = licPackageId(item);
+
+        if (!Number.isInteger(subid) || subid <= 0) continue;
+
+        if (!licenseMap[subid]) {
+            licenseMap[subid] = {
+                pm: licNum(item.payment_method),
+                apps: null
+            };
+        }
+    }
+
+    const toFetch = Object.entries(licenseMap)
+        .filter(([, rec]) => !Array.isArray(rec.apps))
+        .map(([subid]) => Number(subid));
+    const pkgToApps = {};
+
+    for (let i = 0; i < toFetch.length; i += 500) {
+        const batch = toFetch.slice(i, i + 500);
+
+        try {
+            const pkgs = await pinfoPkgs(batch);
+
+            for (const subid of batch) {
+                const obj = pkgs[subid] || pkgs[String(subid)];
+                const src = (obj && (obj.packageinfo || obj)) || null;
+                const ids = (src && (src.appids ?? src.appIds)) || null;
+
+                if (Array.isArray(ids)) {
+                    pkgToApps[subid] = ids
+                        .map(Number)
+                        .filter(n => Number.isInteger(n) && n > 0);
+                }
+            }
+        } catch (e) {
+            console.error(
+                `Ошибка productinfo (${e.message}) — часть пакетов без appid.`
+            );
+        }
+
+        console.log(
+            `Лицензии: изучено пакетов ` +
+            `${Math.min(i + 500, toFetch.length)}/${toFetch.length}.`
+        );
+
+        await sleep(2000);
+    }
+
+    for (const subid of toFetch) {
+        if (pkgToApps[subid]) licenseMap[subid].apps = pkgToApps[subid];
+    }
+
+    if (toFetch.length) writeJSON(LICENSE_MAP_FILE, licenseMap);
+
+    const status = new Map();
+
+    for (const rec of Object.values(licenseMap)) {
+        if (!Array.isArray(rec.apps)) continue;
+
+        const isFreeLic = FREE_PAYMENT_METHODS.has(rec.pm);
+
+        for (const appid of rec.apps) {
+            const entry = status.get(appid) || { paid: false, free: false };
+
+            if (isFreeLic) entry.free = true; else entry.paid = true;
+
+            status.set(appid, entry);
+        }
+    }
+
+    return new Set(
+        [...status]
+            .filter(([, e]) => e.paid && !e.free)
+            .map(([id]) => id)
+    );
+};
+
+// Игровое время посеянной игры (v1 игнорирует appids_filter — фильтр на месте).
+const getPlaytime = appid => new Promise(resolve => {
+    const sid = user.steamID && user.steamID.getSteamID64();
+
+    if (!sid) return resolve(null);
+
+    const url =
+        `https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/` +
+        `?key=${API_KEY}&steamid=${sid}&include_played_free_games=1`;
+
+    const req = https.get(url, r => {
+        if (r.statusCode !== 200) {
+            r.resume();
+            return resolve(null);
+        }
+
+        let body = '';
+
+        r.on('data', d => body += d);
+        r.on('end', () => {
+            try {
+                const games =
+                    ((JSON.parse(body).response || {}).games) || [];
+                const g = games.find(x => x.appid === appid);
+
+                resolve(g
+                    ? {
+                        total: g.playtime_forever,
+                        recent: g.playtime_2weeks || 0
+                    }
+                    : { total: 0, recent: 0 });
+            } catch {
+                resolve(null);
+            }
+        });
+    });
+
+    req.setTimeout(30000, () => {
+        req.destroy();
+        resolve(null);
+    });
+
+    req.on('error', () => resolve(null));
+});
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -642,6 +831,23 @@ const sessionMain = async (resolve, myGen) => {
         console.log(`Из них в вашей библиотеке: ${ownedCards}.`);
     }
 
+    let paidApps = null;
+
+    try {
+        for (let i = 0; i < 50 && !(user.licenses || []).length; i++) {
+            await sleep(500);
+        }
+
+        paidApps = await ensureLicenseMap();
+
+        console.log(`Посев: игр с платной лицензией ${paidApps.size}.`);
+    } catch (e) {
+        console.warn(
+            `Карта лицензий недоступна (${e.message}) — ` +
+            'фаза посева пропущена в этой сессии.'
+        );
+    }
+
     let sessionCards = 0;
     let sessionSeeded = 0;
 
@@ -752,9 +958,16 @@ const sessionMain = async (resolve, myGen) => {
     const seedPhase = async badged => {
         const now = Date.now();
 
+        if (paidApps === null) {
+            console.log('Карта лицензий недоступна — посев пропускаю.');
+
+            return 0;
+        }
+
         const candidates = [...cardSet]
             .filter(id =>
                 owned.has(id) &&
+                paidApps.has(id) &&
                 !badged.has(id) &&
                 !state.stuck[id] &&
                 !state.f2p[id] &&
@@ -808,14 +1021,40 @@ const sessionMain = async (resolve, myGen) => {
                 // идёт как раньше; страховка — «застрявшие» (STUCK_POLLS).
             }
 
+            const remainingMs = Math.min(
+                stopAt,
+                startedAt + MAX_RUNTIME_MS
+            ) - Date.now();
+            const playMs = Math.min(
+                SEED_PLAY_MS,
+                remainingMs - 2 * 60 * 1000
+            );
+
+            if (playMs < 30 * 60 * 1000) {
+                console.log(`До останова меньше часа — посев ${id} не начинаю.`);
+
+                break;
+            }
+
             user.gamesPlayed([id]);
 
             console.log(
                 `Посев: ${id} — ${nameOf(names, id)} ` +
-                `(${Math.round(SEED_PLAY_MS / 60000)} мин).`
+                `(${Math.round(playMs / 60000)} мин).`
             );
 
-            await sleep(SEED_PLAY_MS);
+            await sleep(playMs);
+
+            try {
+                const pt = await getPlaytime(id);
+
+                if (pt !== null) {
+                    console.log(
+                        `playtime ${id}: ${pt.total} мин ` +
+                        `(за 2 недели: ${pt.recent}).`
+                    );
+                }
+            } catch { /* не критично */ }
 
             if (stale()) break; // сбой во время сна — не помечаем посев вслепую
 
@@ -922,6 +1161,8 @@ const main = async () => {
 
         state.seeded = fresh.seeded || {};
         state.stuck = fresh.stuck || {};
+        state.f2p = fresh.f2p || {};
+        state.f2pChecked = fresh.f2pChecked || {};
 
         try {
             user.logOff();
