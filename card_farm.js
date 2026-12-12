@@ -1,7 +1,18 @@
 #!/usr/bin/env node
 'use strict';
 
-// card_farm.js — фарм карточек Steam на headless-сервере. Версия 6.3.
+// card_farm.js — фарм карточек Steam на headless-сервере. Версия 6.5.
+//
+// Отличия от версии 6.5:
+//   Платность по БЕЛОМУ списку бесплатных payment_method: бесплатные —
+//   закрытый набор (None 0, HardwarePromo 16, AuthorizedDevice 30,
+//   AutoGrant 64, Valve 129, SteamPressMaster 130, StorePromotion 131,
+//   OEMTicket 256, Complimentary 1024); всё неизвестное считается
+//   платным. Журналы выдач конвейера (freepackages, promo_claim,
+//   catchup) отсекают бесплатные раздачи независимо от pm. Пересечения
+//   «платная лицензия + бесплатная выдача» пишутся в
+//   data/double_licenses.json (кандидаты на удаление через Steam
+//   Support), но из посева не убираются — платная лицензия главнее.
 //
 // Отличия от версии 6.3:
 //   Посев только по платным лицензиям (карта лицензий, licenses_map.json):
@@ -178,7 +189,7 @@ const saveState = () => writeJSON(STATE_FILE, state);
 // не дропают никогда. Посев играет только игры с платной лицензией и без
 // бесплатной. Карта subid -> {pm, apps} кэшируется и пополняется по мере
 // новых лицензий; getProductInfo запрашивается только для новых пакетов.
-const FREE_PAYMENT_METHODS = new Set([0, 16, 30, 64, 129, 130, 131, 256, 1024]);
+const FREE_PAYMENT_METHODS = new Set([0, 16, 30, 64, 129, 130, 131, 256, 1024]); // None, HardwarePromo, AuthorizedDevice, AutoGrant, Valve, SteamPressMaster, StorePromotion, OEMTicket, Complimentary
 
 const licNum = value => {
     if (value === null || value === undefined) return NaN;
@@ -207,6 +218,39 @@ const licPackageId = item => {
     return NaN;
 };
 
+// Журналы выдач конвейера: что было активировано бесплатно скриптами.
+// freepackages/catchup помечают обработанные ПАКЕТЫ (subid), promo_claim —
+// активированные appid. Игра, у которой кроме платной есть бесплатная
+// выдача, сеется как платная (она и есть платная), но попадает в
+// double_licenses.json — двойную лицензию Steam Support может удалить,
+// после чего дропы нередко восстанавливаются.
+const GRANT_FILES = [
+    ['freepackages_state.json', 'processed', 'subs'],
+    ['catchup_state.json', 'processed', 'subs'],
+    ['promo_state.json', 'claimed', 'apps']
+];
+
+const DOUBLE_LICENSES_FILE = path.join(DATA, 'double_licenses.json');
+
+const loadFreeGrants = () => {
+    const subs = new Set();
+    const apps = new Set();
+
+    for (const [file, key, kind] of GRANT_FILES) {
+        const st = readJSON(path.join(DATA, file), {});
+
+        for (const id of Object.keys(st[key] || {})) {
+            const n = Number(id);
+
+            if (Number.isInteger(n) && n > 0) {
+                (kind === 'apps' ? apps : subs).add(n);
+            }
+        }
+    }
+
+    return { subs, apps };
+};
+
 let licenseMap = readJSON(LICENSE_MAP_FILE, {});
 
 const pinfoPkgs = packages => new Promise((res, rej) =>
@@ -216,7 +260,9 @@ const pinfoPkgs = packages => new Promise((res, rej) =>
     })
 );
 
-// Платные игры: есть платная лицензия и НЕТ бесплатной.
+// Фармируемые: есть платная лицензия. Бесплатные выдачи (журналы
+// конвейера и бесплатные pm) карточек не дают; пересечение «платная +
+// бесплатная» пишется в double_licenses.json, но из посева не убирается.
 const ensureLicenseMap = async () => {
     if (!user.steamID) {
         throw new Error('Сессия потеряна (steamID недоступен)');
@@ -282,26 +328,57 @@ const ensureLicenseMap = async () => {
     if (toFetch.length) writeJSON(LICENSE_MAP_FILE, licenseMap);
 
     const status = new Map();
+    const grants = loadFreeGrants();
 
-    for (const rec of Object.values(licenseMap)) {
+    for (const [subid, rec] of Object.entries(licenseMap)) {
         if (!Array.isArray(rec.apps)) continue;
 
-        const isFreeLic = FREE_PAYMENT_METHODS.has(rec.pm);
+        const granted =
+            FREE_PAYMENT_METHODS.has(rec.pm) ||
+            grants.subs.has(Number(subid));
 
         for (const appid of rec.apps) {
             const entry = status.get(appid) || { paid: false, free: false };
 
-            if (isFreeLic) entry.free = true; else entry.paid = true;
+            if (granted) entry.free = true; else entry.paid = true;
 
             status.set(appid, entry);
         }
     }
 
-    return new Set(
-        [...status]
-            .filter(([, entry]) => entry.paid && !entry.free)
-            .map(([id]) => id)
-    );
+    for (const appid of grants.apps) {
+        const entry = status.get(appid);
+
+        if (entry) entry.free = true;
+    }
+
+    const paidApps = new Set();
+    const doubles = [];
+
+    for (const [id, entry] of status) {
+        if (!entry.paid) continue;
+
+        paidApps.add(id);
+
+        if (entry.free) doubles.push(id);
+    }
+
+    if (doubles.length) {
+        writeJSON(
+            DOUBLE_LICENSES_FILE,
+            {
+                updated: new Date().toISOString(),
+                appids: doubles.sort((a, b) => a - b)
+            }
+        );
+
+        console.log(
+            `Двойных лицензий (платная + бесплатная выдача): ` +
+            `${doubles.length} — список в data/double_licenses.json.`
+        );
+    }
+
+    return paidApps;
 };
 
 // Игровое время посеянной игры (v1 игнорирует appids_filter — фильтр на месте).
@@ -976,11 +1053,15 @@ const sessionMain = async (resolve, myGen) => {
             .sort((a, b) => a - b);
 
         const noBadge = [...cardSet]
-            .filter(id => owned.has(id) && !badged.has(id) && !state.stuck[id])
+            .filter(id =>
+                owned.has(id) &&
+                paidApps.has(id) &&
+                !badged.has(id) &&
+                !state.stuck[id])
             .length;
 
         console.log(
-            `Карточных игр без значка: ${noBadge}, ` +
+            `Карточных игр без значка (платные): ${noBadge}, ` +
             `кандидатов на посев сейчас: ${candidates.length}.`
         );
 
