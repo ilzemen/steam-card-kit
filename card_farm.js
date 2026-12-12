@@ -106,7 +106,7 @@ const MAX_RUNTIME_MS = 7 * 60 * 60 * 1000;
 // Посев: ОДНА игра за раз. Steam учитывает время и дропы только у первой
 // игры в gamesPlayed — пачками карточки не капают. 30 минут на игру
 // покрывает среднее время до первого дропа.
-const SEED_PLAY_MS = 2 * 60 * 60 * 1000;
+const SEED_PLAY_MS = 45 * 60 * 1000;
 
 // Если за столько опросов подряд дропов нет — чёрный список.
 const STUCK_POLLS = 3;
@@ -178,7 +178,7 @@ const saveState = () => writeJSON(STATE_FILE, state);
 // не дропают никогда. Посев играет только игры с платной лицензией и без
 // бесплатной. Карта subid -> {pm, apps} кэшируется и пополняется по мере
 // новых лицензий; getProductInfo запрашивается только для новых пакетов.
-const FREE_PAYMENT_METHODS = new Set([0, 5, 130]); // None, Complimentary, Free
+const FREE_PAYMENT_METHODS = new Set([0, 64, 128, 512, 1024]); // None, Complimentary, Free
 
 const licNum = value => {
     if (value === null || value === undefined) return NaN;
