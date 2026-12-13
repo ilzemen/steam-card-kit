@@ -1,81 +1,21 @@
 #!/usr/bin/env node
 'use strict';
 
-// card_farm.js — фарм карточек Steam на headless-сервере. Версия 6.5.
+// card_farm.js — фарм карточек Steam на headless-сервере. Версия 6.6.
 //
-// Отличия от версии 6.5:
-//   Платность по БЕЛОМУ списку бесплатных payment_method: бесплатные —
-//   закрытый набор (None 0, HardwarePromo 16, AuthorizedDevice 30,
-//   AutoGrant 64, Valve 129, SteamPressMaster 130, StorePromotion 131,
-//   OEMTicket 256, Complimentary 1024); всё неизвестное считается
-//   платным. Журналы выдач конвейера (freepackages, promo_claim,
-//   catchup) отсекают бесплатные раздачи независимо от pm. Пересечения
-//   «платная лицензия + бесплатная выдача» пишутся в
-//   data/double_licenses.json (кандидаты на удаление через Steam
-//   Support), но из посева не убираются — платная лицензия главнее.
-//
-// Отличия от версии 6.3:
-//   Посев только по платным лицензиям (карта лицензий, licenses_map.json):
-//   бесплатные лицензии карточек не дропают никогда (ASF FAQ, Steamworks
-//   Free to Keep) — ночные часы больше не тратятся на промо/F2P/freepackage
-//   игры. «Бывшие платные» с платной лицензией дропают независимо от
-//   is_free в магазине. Плюс кап посева по останову (сессия закрывается
-//   сама к 6:30) и лог playtime после каждого посева.
-//
-// Отличия от версии 6.1:
-//   F2P-фильтр до посева: кандидат проверяется анонимным appdetails
-//   (is_free); бесплатные игры (Pox Nora, EverQuest II и т. п.) карточек
-//   без внутриигровых покупок на $9 не дропают — посев 2 часа впустую.
-//   Результат кэшируется в state.f2p (навсегда) и state.f2pChecked
-//   (платные, чтобы не переспрашивать); при сбое сети решение
-//   не кэшируется — страховкой остаётся механизм «застрявших».
-//
-// Отличия от версии 6:
-//   1. Счётчик поколений сессий: после сбоев соединения старая сессия
-//      больше не «доживает» параллельно с новой (раньше два цикла
-//      одновременно сеяли одни и те же игры — повторные «Посев: ...»
-//      в логе после eresult 34).
-//   2. При переподключении состояние (seeded/stuck) перечитывается
-//      с диска — посеянные до сбоя игры не переигрываются заново.
-//   3. Таймер пересчёта значков — в составе той же очистки; зомби-сессии
-//      не продолжают опрашивать API после выхода.
-//
-// Отличия от версии 5:
-//   1. Посев ПО ОДНОЙ игре за раз, по 30 минут (config не нужен —
-//      константа SEED_PLAY_MS). Причина: Steam начисляет игровое время
-//      и карточки только игре, которая стоит ПЕРВОЙ в списке gamesPlayed.
-//      Пачки по 25 игр давали 3 минуты времени лишь первой игре пачки —
-//      до порога первого дропа не доживала ни одна. Отсюда «карточек
-//      дропнуло 0» при посеянных 3250.
-//   2. Пересчёт значков после каждой посеянной игры (раз в 30 минут),
-//      при появлении дропов — немедленный переход к фазе фарма.
-//   3. Реальный темп: 13–14 игр за ночную сессию. Честная арифметика,
-//      а не иллюзия «500 игр в час».
-//
-// Отличия от версии 4: сетевые сбои не убивают сессию (сохранение
-// состояния, переподключение до 5 попыток); фатальны только протухший
-// токен и неверный API-ключ. Отличия от версии 3: запросы к Web API
-// с таймаутом 30 с и до 3 повторов.
-//
-// Как устроен Steam:
-//   API GetBadges видит только игры, у которых УЖЕ есть значок-статистика
-//   (то есть хотя бы раз запущенные с зарегистрированным временем).
-//   Две фазы:
-//   Фаза 1 (фарм): игры с недокопанными дропами; сортировка по возрастанию
-//   остатка — первыми идут игры, у которых осталась одна карточка.
-//   Фаза 2 (посев): карточные игры из библиотеки без значка получают
-//   по 30 минут «игры» ПО ОДНОЙ; после каждой — пересчёт значков, при
-//   появлении дропов возврат к фазе 1.
-//   Застрявшие (f2p и «двойные лицензии»): 3 опроса без дропов — чёрный
-//   список в data/cards_state.json.
-//
-// Список карточных игр: репозиторий Citrinate/Steam-MarketableApps,
-// кэш 7 дней. Останов: ближайшее 6:30 после старта (не позже 7 часов).
-//
-// Нужен Steam Web API key в config.json:
-//   { "username": "...", "apiKey": "ВАШ_КЛЮЧ" }
-//
-// Запуск: node card_farm.js
+// Отличия от 6.5:
+//   1. Посев больше не зацикливается на первых appid: кандидаты сортируются
+//      по времени последнего посева, а не по возрастанию appid.
+//   2. Двойные лицензии (платная + бесплатная) ИСКЛЮЧЕНЫ из посева, пока
+//      бесплатная не удалена через Steam Support.
+//   3. state.stuck теперь временный: игра возвращается в ротацию через
+//      STUCK_RETRY_MS, а не остаётся в чёрном списке навсегда.
+//   4. Посев длится SEED_PLAY_MS (2 часа), но раз в 15 минут проверяются
+//      значки. Если дроп появился раньше — посев прерывается и скрипт
+//      сразу переходит к фарму.
+//   5. Карта лицензий строится только по ТЕКУЩИМ лицензиям аккаунта,
+//      старые записи из licenses_map.json больше не делают игру «платной».
+//   6. Проверка ограниченного аккаунта: на limited account карточки не идут.
 
 const fs = require('fs');
 const path = require('path');
@@ -88,12 +28,10 @@ const DATA = path.join(DIR, 'data');
 const TOKEN_FILE = path.join(DATA, 'token_card_farm.txt');
 const SHARED_TOKEN_FILE = path.join(DATA, 'refresh_token');
 
-// Свой токен на скрипт: общий refresh token вызывал замену
-// сессий (eresult 34) при одновременных входах. При первом
-// запуске копируем общий токен, дальше у каждого свой.
 if (!fs.existsSync(TOKEN_FILE) && fs.existsSync(SHARED_TOKEN_FILE)) {
     fs.copyFileSync(SHARED_TOKEN_FILE, TOKEN_FILE);
 }
+
 const OWNED_FILE = path.join(DIR, 'all_owned_apps.txt');
 const CARDS_FILE = path.join(DATA, 'marketable_apps.json');
 const STATE_FILE = path.join(DATA, 'cards_state.json');
@@ -114,21 +52,22 @@ const STOP_HOUR = 6;
 const STOP_MIN = 30;
 const MAX_RUNTIME_MS = 7 * 60 * 60 * 1000;
 
-// Посев: ОДНА игра за раз. Steam учитывает время и дропы только у первой
-// игры в gamesPlayed — пачками карточки не капают. 30 минут на игру
-// покрывает среднее время до первого дропа.
-const SEED_PLAY_MS = 45 * 60 * 1000;
+// Посев: ОДНА игра за раз. 2 часа — потому что часть игр отдаёт первую
+// карточку заметно позже 45 минут. Проверка значков каждые 15 минут
+// позволяет выйти из посева сразу после появления дропа.
+const SEED_PLAY_MS = 120 * 60 * 1000;
+const SEED_CHECK_MS = 15 * 60 * 1000;
 
-// Если за столько опросов подряд дропов нет — чёрный список.
-const STUCK_POLLS = 3;
+// Если за столько опросов подряд дропов нет — временный чёрный список.
+const STUCK_POLLS = 4;
+// Через сколько дней можно снова попробовать «застрявшую» игру.
+const STUCK_RETRY_MS = 7 * 24 * 60 * 60 * 1000;
 // Через сколько дней можно пересеять игру, если значок так и не появился.
 const SEED_RETRY_MS = 3 * 24 * 60 * 60 * 1000;
 
-// Таймаут и повторы для запросов к Web API.
 const API_TIMEOUT_MS = 30000;
 const API_RETRIES = 3;
 
-// Переподключение при сетевых сбоях.
 const MAX_RECONNECTS = 5;
 const RECONNECT_WAIT_MS = 60 * 1000;
 
@@ -178,18 +117,34 @@ const state = readJSON(STATE_FILE, {});
 
 state.seeded = state.seeded || {};
 state.stuck = state.stuck || {};
-state.f2p = state.f2p || {};        // подтверждённые is_free=true
-state.f2pChecked = state.f2pChecked || {}; // подтверждённые платные
+state.f2p = state.f2p || {};
+state.f2pChecked = state.f2pChecked || {};
 
 const saveState = () => writeJSON(STATE_FILE, state);
 
+const isStuck = id => {
+    const t = state.stuck[id];
+
+    return !!t && Date.now() - t < STUCK_RETRY_MS;
+};
+
 // --- Лицензии: платные против бесплатных ------------------------------------
 
-// Бесплатные лицензии (промо, активации бесплатных пакетов, F2P) карточки
-// не дропают никогда. Посев играет только игры с платной лицензией и без
-// бесплатной. Карта subid -> {pm, apps} кэшируется и пополняется по мере
-// новых лицензий; getProductInfo запрашивается только для новых пакетов.
-const FREE_PAYMENT_METHODS = new Set([0, 16, 30, 64, 129, 130, 131, 256, 1024]); // None, HardwarePromo, AuthorizedDevice, AutoGrant, Valve, SteamPressMaster, StorePromotion, OEMTicket, Complimentary
+// Бесплатные лицензии карточек не дропают. Список закрытый; всё, что
+// не входит в него, считается платным. FamilyGroup (1025) тоже не даёт
+// карточек на этом аккаунте.
+const FREE_PAYMENT_METHODS = new Set([
+    0,    // None
+    16,   // HardwarePromo
+    30,   // AuthorizedDevice
+    64,   // AutoGrant
+    129,  // Valve
+    130,  // SteamPressMaster
+    131,  // StorePromotion
+    256,  // OEMTicket
+    1024, // Complimentary
+    1025  // FamilyGroup
+]);
 
 const licNum = value => {
     if (value === null || value === undefined) return NaN;
@@ -201,7 +156,9 @@ const licNum = value => {
 const licPackageId = item => {
     if (!item || typeof item !== 'object') return NaN;
 
-    const direct = licNum(item.package_id ?? item.packageID ?? item.package);
+    const direct = licNum(
+        item.package_id ?? item.packageID ?? item.package
+    );
 
     if (Number.isInteger(direct) && direct > 0) return direct;
 
@@ -219,11 +176,6 @@ const licPackageId = item => {
 };
 
 // Журналы выдач конвейера: что было активировано бесплатно скриптами.
-// freepackages/catchup помечают обработанные ПАКЕТЫ (subid), promo_claim —
-// активированные appid. Игра, у которой кроме платной есть бесплатная
-// выдача, сеется как платная (она и есть платная), но попадает в
-// double_licenses.json — двойную лицензию Steam Support может удалить,
-// после чего дропы нередко восстанавливаются.
 const GRANT_FILES = [
     ['freepackages_state.json', 'processed', 'subs'],
     ['catchup_state.json', 'processed', 'subs'],
@@ -260,9 +212,10 @@ const pinfoPkgs = packages => new Promise((res, rej) =>
     })
 );
 
-// Фармируемые: есть платная лицензия. Бесплатные выдачи (журналы
-// конвейера и бесплатные pm) карточек не дают; пересечение «платная +
-// бесплатная» пишется в double_licenses.json, но из посева не убирается.
+// Платная лицензия = есть платный payment_method и НЕТ бесплатной
+// лицензии/выдачи на этот appid. Двойные лицензии исключаются из посева:
+// Steam может использовать бесплатную лицензию, и карточки не идут,
+// пока её не удалить через поддержку.
 const ensureLicenseMap = async () => {
     if (!user.steamID) {
         throw new Error('Сессия потеряна (steamID недоступен)');
@@ -272,22 +225,38 @@ const ensureLicenseMap = async () => {
 
     if (!licenses.length) throw new Error('Steam не прислал список лицензий');
 
+    const currentSubs = new Set();
+    let unknownPm = 0;
+
     for (const item of licenses) {
         const subid = licPackageId(item);
 
         if (!Number.isInteger(subid) || subid <= 0) continue;
 
+        const pm = licNum(item.payment_method);
+
+        if (!Number.isInteger(pm)) unknownPm++;
+
         if (!licenseMap[subid]) {
-            licenseMap[subid] = {
-                pm: licNum(item.payment_method),
-                apps: null
-            };
+            licenseMap[subid] = { pm, apps: null };
+        } else {
+            // Всегда обновляем payment_method по текущей лицензии.
+            licenseMap[subid].pm = pm;
         }
+
+        currentSubs.add(subid);
     }
 
-    const toFetch = Object.entries(licenseMap)
-        .filter(([, rec]) => !Array.isArray(rec.apps))
-        .map(([subid]) => Number(subid));
+    if (unknownPm) {
+        console.warn(
+            `Лицензий с нераспознанным payment_method: ${unknownPm}. ` +
+            'Они считаются платными — проверьте licenses_map.json.'
+        );
+    }
+
+    const toFetch = [...currentSubs]
+        .filter(subid => !Array.isArray(licenseMap[subid].apps))
+        .map(Number);
     const pkgToApps = {};
 
     for (let i = 0; i < toFetch.length; i += 500) {
@@ -331,6 +300,7 @@ const ensureLicenseMap = async () => {
     const grants = loadFreeGrants();
 
     for (const [subid, rec] of Object.entries(licenseMap)) {
+        if (!currentSubs.has(Number(subid))) continue;
         if (!Array.isArray(rec.apps)) continue;
 
         const granted =
@@ -358,30 +328,34 @@ const ensureLicenseMap = async () => {
     for (const [id, entry] of status) {
         if (!entry.paid) continue;
 
-        paidApps.add(id);
+        if (entry.free) {
+            // Платная + бесплатная: НЕ сеем, пока бесплатную не удалили.
+            doubles.push(id);
+            continue;
+        }
 
-        if (entry.free) doubles.push(id);
+        paidApps.add(id);
     }
 
-    if (doubles.length) {
-        writeJSON(
-            DOUBLE_LICENSES_FILE,
-            {
-                updated: new Date().toISOString(),
-                appids: doubles.sort((a, b) => a - b)
-            }
-        );
+    writeJSON(
+        DOUBLE_LICENSES_FILE,
+        {
+            updated: new Date().toISOString(),
+            appids: doubles.sort((a, b) => a - b)
+        }
+    );
 
+    if (doubles.length) {
         console.log(
-            `Двойных лицензий (платная + бесплатная выдача): ` +
-            `${doubles.length} — список в data/double_licenses.json.`
+            `Двойных лицензий (платная + бесплатная): ${doubles.length}. ` +
+            'Исключены из посева до удаления бесплатной лицензии. ' +
+            'Список: data/double_licenses.json.'
         );
     }
 
     return paidApps;
 };
 
-// Игровое время посеянной игры (v1 игнорирует appids_filter — фильтр на месте).
 const getPlaytime = appid => new Promise(resolve => {
     const sid = user.steamID && user.steamID.getSteamID64();
 
@@ -426,7 +400,6 @@ const getPlaytime = appid => new Promise(resolve => {
     req.on('error', () => resolve(null));
 });
 
-
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 const hhmm = d => {
@@ -435,8 +408,6 @@ const hhmm = d => {
     return `${h}:${m}`;
 };
 
-// Останов = ближайшее 6:30 ПОСЛЕ старта сессии. Дневной запуск получает
-// свой предел от момента запуска, ночной кронный — до 6:30 утра.
 const nextStopAt = startMs => {
     const d = new Date(startMs);
     const stop = new Date(
@@ -454,7 +425,6 @@ const nextStopAt = startMs => {
     return stop.getTime();
 };
 
-// Названия игр — из снимка библиотеки, чтобы лог был читабельным.
 const loadNames = () => {
     const names = new Map();
 
@@ -464,7 +434,7 @@ const loadNames = () => {
 
             if (m) names.set(Number(m[1]), m[2]);
         }
-    } catch { /* снимка нет — в логе будут только appid */ }
+    } catch { /* снимка нет */ }
 
     return names;
 };
@@ -478,7 +448,7 @@ const loadOwnedIds = () => {
 
             if (m) ids.add(Number(m[1]));
         }
-    } catch { /* снимка нет — посев будет недоступен */ }
+    } catch { /* снимка нет */ }
 
     return ids;
 };
@@ -486,8 +456,6 @@ const loadOwnedIds = () => {
 const nameOf = (names, appid) =>
     names.get(appid) || `(appid ${appid})`;
 
-// Запрос к Web API: таймаут 30 с, до 3 повторов на сетевые сбои.
-// 403/401 не повторяем — это проблема ключа, а не сети.
 const apiGet = async pathname => {
     const url =
         `https://api.steampowered.com${pathname}` +
@@ -537,10 +505,6 @@ const apiGet = async pathname => {
     throw lastErr;
 };
 
-// Бесплатность приложения: анонимный appdetails (поле is_free,
-// язык и регион на него не влияют). true/false — надёжный ответ,
-// null — ответ не получен (сеть, 429, кривой JSON): решение НЕ
-// кэшируется, при следующем посеве проверка повторится.
 const checkIsFree = appid => new Promise(resolve => {
     const url =
         `https://store.steampowered.com/api/appdetails?appids=${appid}` +
@@ -579,11 +543,7 @@ const checkIsFree = appid => new Promise(resolve => {
     req.on('error', () => resolve(null));
 });
 
-// Значки аккаунта. 403 — громкая подсказка про ключ.
 const getBadges = async () => {
-    // Потеря сессии: steamID сбрасывается в null, и .toString()
-    // падал с "Cannot read properties of null". Теперь это чистая
-    // ошибка сессии — её обработает переподключение в main().
     if (!user.steamID) {
         throw new Error('Сессия потеряна (steamID недоступен)');
     }
@@ -633,7 +593,6 @@ const getBadges = async () => {
     };
 };
 
-// Список карточных игр: скачивается раз в 7 дней, при сбое берётся кэш.
 const downloadFile = (url, dest, maxAgeMs) => new Promise((res, rej) => {
     try {
         const stat = fs.statSync(dest);
@@ -721,7 +680,6 @@ const loadCardSet = async () => {
     return null;
 };
 
-// PICS cache не включаем — он вызывал длительное зависание.
 const user = new SteamUser({
     dataDirectory: path.join(DATA, 'card_farm'),
     renewRefreshTokens: true
@@ -748,7 +706,8 @@ const askCode = question => new Promise(resolve => {
 user.on('steamGuard', async (domain, callback, lastCodeWrong) => {
     if (!process.stdin.isTTY) {
         console.error(
-            'Нужен код Steam Guard, но запуск без терминала. Запустите card_farm.js вручную.'
+            'Нужен код Steam Guard, но запуск без терминала. ' +
+            'Запустите card_farm.js вручную.'
         );
 
         process.exit(1);
@@ -763,10 +722,8 @@ let exiting = false;
 let blocked = false;
 let sessionResolve = null;
 let sessionReject = null;
-let sessionGen = 0; // номер активной сессии; старые поколения прерываются
+let sessionGen = 0;
 
-// blocked=true означает, что в игру играет ДРУГОЙ клиент. Своя
-// gamesPlayed этот флаг не поднимает.
 user.on('playingState', (blockedFlag, playingAppIds) => {
     blocked = !!blockedFlag;
 
@@ -775,12 +732,10 @@ user.on('playingState', (blockedFlag, playingAppIds) => {
 
 user.on('error', err => {
     if (err.eresult === 34) {
-        // LogonSessionReplaced: выкинул другой вход. После патча
-        // machineID это должно исчезнуть; если случилось — выходим
-        // чисто, следующий запуск по крону продолжит работу.
         console.log('Сессию Steam заменил другой вход; выходим чисто.');
         process.exit(0);
     }
+
     console.error(
         'Ошибка:',
         err.message,
@@ -792,7 +747,8 @@ user.on('error', err => {
         fs.unlinkSync(TOKEN_FILE);
 
         console.log(
-            'Токен удалён. Запустите node card_farm.js вручную — скрипт запросит пароль и код.'
+            'Токен удалён. Запустите node card_farm.js вручную — ' +
+            'скрипт запросит пароль и код.'
         );
 
         process.exit(1);
@@ -815,8 +771,6 @@ process.on('SIGINT', () => {
     process.exit(0);
 });
 
-// Сессия: вход, затем основная работа. Resolve — нормальное завершение,
-// reject — сбой, который обработает переподключение в main().
 const runSession = () => new Promise((resolve, reject) => {
     sessionResolve = resolve;
 
@@ -859,7 +813,8 @@ const runSession = () => new Promise((resolve, reject) => {
         );
     } else {
         console.error(
-            'Токена нет, а запуск без терминала — ввести пароль некому. Запустите card_farm.js вручную.'
+            'Токена нет, а запуск без терминала — ввести пароль некому. ' +
+            'Запустите card_farm.js вручную.'
         );
 
         process.exit(1);
@@ -867,8 +822,6 @@ const runSession = () => new Promise((resolve, reject) => {
 });
 
 const sessionMain = async (resolve, myGen) => {
-    // Признак устаревшего поколения: если случился сбой и началась новая
-    // сессия, все циклы этого поколения обязаны немедленно выйти.
     const stale = () => myGen !== sessionGen;
     const startedAt = Date.now();
     const stopAt = nextStopAt(startedAt);
@@ -883,7 +836,7 @@ const sessionMain = async (resolve, myGen) => {
     user.setPersona(SteamUser.EPersonaState.Online);
     await sleep(5000);
 
-    if (stale()) return; // пока мы ждали, началась новая сессия
+    if (stale()) return;
 
     const outOfTime = () =>
         Date.now() >= stopAt || Date.now() - startedAt >= MAX_RUNTIME_MS;
@@ -896,6 +849,13 @@ const sessionMain = async (resolve, myGen) => {
         return finish('Аккаунт занят другим клиентом.');
     }
 
+    if (user.isLimitedAccount === true) {
+        return finish(
+            'Аккаунт ограничен (limited): карточки не выдаются, ' +
+            'пока не выполнены условия Steam.'
+        );
+    }
+
     const cardSet = await loadCardSet();
 
     if (stale()) return;
@@ -906,9 +866,6 @@ const sessionMain = async (resolve, myGen) => {
         console.log(`Из них в вашей библиотеке: ${ownedCards}.`);
     }
 
-    // Посев только по платным лицензиям: бесплатные лицензии карточек
-    // не дропают никогда. Карта строится один раз и кэшируется; платная =
-    // есть лицензия с платным payment_method и нет бесплатной на этот appid.
     let paidApps = null;
     let seedCapped = false;
 
@@ -954,7 +911,6 @@ const sessionMain = async (resolve, myGen) => {
         setTimeout(() => resolve(), 2000);
     }
 
-    // Фарм одной игры до её завершения, чёрного списка или останова.
     const farmOne = async farm => {
         if (stale()) return;
 
@@ -1013,8 +969,9 @@ const sessionMain = async (resolve, myGen) => {
                 saveState();
 
                 console.log(
-                    `Дропов нет ${STUCK_POLLS} опроса подряд — ` +
-                    `${nameOf(names, farm.appid)} отправлена в чёрный список.`
+                    `Дропов нет ${STUCK_POLLS} опросов подряд — ` +
+                    `${nameOf(names, farm.appid)} временно исключена ` +
+                    `на ${Math.round(STUCK_RETRY_MS / 86400000)} дней.`
                 );
 
                 return;
@@ -1029,11 +986,8 @@ const sessionMain = async (resolve, myGen) => {
         }
     };
 
-    // Посев ПО ОДНОЙ игре за раз. Steam учитывает игровое время и дропы
-    // только у первой игры в списке gamesPlayed — пачками карточки не
-    // капают ни у кого, кроме первой. Поэтому кандидат играется
-    // последовательно: SEED_PLAY_MS на игру, после каждой — пересчёт
-    // значков; при появлении дропов возврат к фазе фарма.
+    // Посев одной игры с проверкой значков каждые 15 минут.
+    // Если дроп появился раньше — выходим и идём в фазу фарма.
     const seedPhase = async badged => {
         const now = Date.now();
 
@@ -1048,16 +1002,21 @@ const sessionMain = async (resolve, myGen) => {
                 owned.has(id) &&
                 paidApps.has(id) &&
                 !badged.has(id) &&
-                !state.stuck[id] &&
+                !isStuck(id) &&
                 (!state.seeded[id] || now - state.seeded[id] > SEED_RETRY_MS))
-            .sort((a, b) => a - b);
+            .sort((a, b) => {
+                const sa = state.seeded[a] || 0;
+                const sb = state.seeded[b] || 0;
+
+                return sa - sb || a - b;
+            });
 
         const noBadge = [...cardSet]
             .filter(id =>
                 owned.has(id) &&
                 paidApps.has(id) &&
                 !badged.has(id) &&
-                !state.stuck[id])
+                !isStuck(id))
             .length;
 
         console.log(
@@ -1072,11 +1031,6 @@ const sessionMain = async (resolve, myGen) => {
         for (const id of candidates) {
             if (outOfTime() || blocked || exiting || stale()) break;
 
-            // Платность решает карта лицензий (ensureLicenseMap):
-            // бесплатные лицензии карточек не дропают никогда, а
-            // «бывшие платные» с платной лицензией дропают независимо
-            // от is_free в магазине. Старый F2P-фильтр по магазину удалён.
-
             const remainingMs = Math.min(
                 stopAt,
                 startedAt + MAX_RUNTIME_MS
@@ -1085,7 +1039,7 @@ const sessionMain = async (resolve, myGen) => {
             const playMs = Math.min(SEED_PLAY_MS, remainingMs - 2 * 60 * 1000);
 
             if (playMs < 30 * 60 * 1000) {
-                console.log('До останова меньше часа — посев завершён.');
+                console.log('До останова меньше 30 минут — посев завершён.');
 
                 seedCapped = true;
 
@@ -1099,7 +1053,46 @@ const sessionMain = async (resolve, myGen) => {
                 `(${Math.round(playMs / 60000)} мин).`
             );
 
-            await sleep(playMs);
+            let left = playMs;
+            let dropSeen = false;
+
+            while (left > 0 && !outOfTime() && !blocked && !stale()) {
+                const chunk = Math.min(SEED_CHECK_MS, left);
+
+                await sleep(chunk);
+                left -= chunk;
+
+                if (stale()) break;
+
+                try {
+                    const badges = await getBadges();
+
+                    if (badges.farms.length) {
+                        dropSeen = true;
+
+                        console.log(
+                            `Пересчёт значков: игр с дропами ` +
+                            `${badges.farms.length}, осталось карточек ` +
+                            `${badges.totalRemaining} — к фазе фарма.`
+                        );
+
+                        break;
+                    }
+                } catch (e) {
+                    if (/Сессия потеряна/.test(e.message)) throw e;
+
+                    console.error(
+                        `Ошибка пересчёта значков (${e.message}) — ` +
+                        'продолжаю посев.'
+                    );
+                }
+            }
+
+            if (stale()) break;
+
+            state.seeded[id] = Date.now();
+            seeded += 1;
+            saveState();
 
             try {
                 const pt = await getPlaytime(id);
@@ -1112,34 +1105,7 @@ const sessionMain = async (resolve, myGen) => {
                 }
             } catch { /* не критично */ }
 
-            if (stale()) break; // сбой во время сна — не помечаем посев вслепую
-
-            state.seeded[id] = Date.now();
-            seeded += 1;
-            saveState();
-
-            let badges = null;
-
-            try {
-                badges = await getBadges();
-            } catch (e) {
-                if (/Сессия потеряна/.test(e.message)) throw e;
-
-                console.error(
-                    `Ошибка пересчёта значков (${e.message}) — продолжаю посев.`
-                );
-
-                continue;
-            }
-
-            if (badges.farms.length) {
-                console.log(
-                    `Пересчёт значков: игр с дропами ${badges.farms.length}, ` +
-                    `осталось карточек ${badges.totalRemaining} — к фазе фарма.`
-                );
-
-                return seeded;
-            }
+            if (dropSeen) return seeded;
         }
 
         return seeded;
@@ -1149,7 +1115,7 @@ const sessionMain = async (resolve, myGen) => {
         !outOfTime() && !blocked && !exiting && !stale() && !seedCapped
     ) {
         const badges = await getBadges();
-        const farms = badges.farms.filter(f => !state.stuck[f.appid]);
+        const farms = badges.farms.filter(f => !isStuck(f.appid));
 
         console.log(
             `Значков: ${badges.count}, игр с недокопанными карточками: ` +
@@ -1163,7 +1129,8 @@ const sessionMain = async (resolve, myGen) => {
 
         if (!cardSet) {
             finish(
-                'Игр с дропами нет, а список карточных игр недоступен — посеять нечего.'
+                'Игр с дропами нет, а список карточных игр недоступен — ' +
+                'посеять нечего.'
             );
 
             return;
@@ -1179,7 +1146,6 @@ const sessionMain = async (resolve, myGen) => {
     );
 };
 
-// Фатальные ошибки: не та сеть, а аккаунт/ключ.
 const isFatal = e =>
     !!e && (
         e.eresult === 5 ||
@@ -1194,7 +1160,7 @@ const main = async () => {
         try {
             await runSession();
 
-            return; // нормальное завершение сессии
+            return;
         } catch (e) {
             err = e;
         }
@@ -1213,8 +1179,6 @@ const main = async () => {
 
         exiting = false;
 
-        // Перечитываем состояние с диска: игры, посеянные до сбоя,
-        // не переигрываем заново.
         const fresh = readJSON(STATE_FILE, {});
 
         state.seeded = fresh.seeded || {};
@@ -1230,7 +1194,8 @@ const main = async () => {
     }
 
     console.error(
-        `Не удалось восстановить сессию за ${MAX_RECONNECTS} попыток. Завершаюсь.`
+        `Не удалось восстановить сессию за ${MAX_RECONNECTS} попыток. ` +
+        'Завершаюсь.'
     );
 
     process.exit(1);
