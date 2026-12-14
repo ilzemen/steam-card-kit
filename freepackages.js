@@ -660,7 +660,13 @@ const run = async () => {
     const now = Date.now();
 
     // Очередь с прошлого прогона: исключаем уже имеющиеся пакеты.
-    const queue = state.queue.filter(subid => !ownedSubs.has(subid));
+    const queue = state.queue.filter(subid => {
+    if (ownedSubs.has(subid)) return false;
+
+    const record = state.processed[subid];
+
+    return !record || record.status === 'retry';
+	});
 
     // Новые кандидаты из списка: не имею, не обработан, не в очереди.
     const toProcess = [...list].filter(subid => {
@@ -760,7 +766,13 @@ const run = async () => {
         await sleep(STORE_PAUSE_MS);
     }
 
-    state.queue = [...new Set(state.queue)];
+    state.queue = [...new Set(state.queue)].filter(subid => {
+    if (ownedSubs.has(subid)) return false;
+
+    const record = state.processed[subid];
+
+    return !record || record.status === 'retry';
+	});
     saveState();
 
     // Активация: до ACTIVATE_LIMIT_PER_RUN попыток за прогон —
