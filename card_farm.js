@@ -1,21 +1,23 @@
 #!/usr/bin/env node
 'use strict';
 
-// card_farm.js — фарм карточек Steam на headless-сервере. Версия 6.6.
+// card_farm.js — фарм карточек Steam на headless-сервере. Версия 6.7.
+//
+// Отличия от 6.6:
+//   1. Добавлен state.dry — игры, которые уже отдали все карточки.
+//      После полного посева без дропа игра помечается «сухой» на 90 дней,
+//      чтобы не тратить на неё 2 часа каждые 3 дня.
+//   2. Кандидаты и счётчик «без значка» исключают сухие игры.
+//   3. state.dry перечитывается при переподключении.
 //
 // Отличия от 6.5:
-//   1. Посев больше не зацикливается на первых appid: кандидаты сортируются
-//      по времени последнего посева, а не по возрастанию appid.
-//   2. Двойные лицензии (платная + бесплатная) ИСКЛЮЧЕНЫ из посева, пока
-//      бесплатная не удалена через Steam Support.
-//   3. state.stuck теперь временный: игра возвращается в ротацию через
-//      STUCK_RETRY_MS, а не остаётся в чёрном списке навсегда.
-//   4. Посев длится SEED_PLAY_MS (2 часа), но раз в 15 минут проверяются
-//      значки. Если дроп появился раньше — посев прерывается и скрипт
-//      сразу переходит к фарму.
-//   5. Карта лицензий строится только по ТЕКУЩИМ лицензиям аккаунта,
-//      старые записи из licenses_map.json больше не делают игру «платной».
-//   6. Проверка ограниченного аккаунта: на limited account карточки не идут.
+//   1. Посев не зацикливается на первых appid: сортировка по времени
+//      последнего посева.
+//   2. Двойные лицензии исключены из посева.
+//   3. state.stuck временный: 7 дней.
+//   4. Посев 2 часа с проверкой значков каждые 15 минут.
+//   5. Карта лицензий строится только по текущим лицензиям.
+//   6. Проверка ограниченного аккаунта.
 
 const fs = require('fs');
 const path = require('path');
@@ -52,18 +54,19 @@ const STOP_HOUR = 6;
 const STOP_MIN = 30;
 const MAX_RUNTIME_MS = 7 * 60 * 60 * 1000;
 
-// Посев: ОДНА игра за раз. 2 часа — потому что часть игр отдаёт первую
-// карточку заметно позже 45 минут. Проверка значков каждые 15 минут
-// позволяет выйти из посева сразу после появления дропа.
+// Посев: одна игра за раз. 2 часа, проверка значков каждые 15 минут.
 const SEED_PLAY_MS = 120 * 60 * 1000;
 const SEED_CHECK_MS = 15 * 60 * 1000;
 
 // Если за столько опросов подряд дропов нет — временный чёрный список.
 const STUCK_POLLS = 4;
-// Через сколько дней можно снова попробовать «застрявшую» игру.
 const STUCK_RETRY_MS = 7 * 24 * 60 * 60 * 1000;
+
 // Через сколько дней можно пересеять игру, если значок так и не появился.
 const SEED_RETRY_MS = 3 * 24 * 60 * 60 * 1000;
+
+// «Сухая» игра: полный посев без дропов. Не трогаем 90 дней.
+const DRY_RETRY_MS = 90 * 24 * 60 * 60 * 1000;
 
 const API_TIMEOUT_MS = 30000;
 const API_RETRIES = 3;
@@ -117,6 +120,7 @@ const state = readJSON(STATE_FILE, {});
 
 state.seeded = state.seeded || {};
 state.stuck = state.stuck || {};
+state.dry = state.dry || {};
 state.f2p = state.f2p || {};
 state.f2pChecked = state.f2pChecked || {};
 
@@ -128,11 +132,14 @@ const isStuck = id => {
     return !!t && Date.now() - t < STUCK_RETRY_MS;
 };
 
+const isDry = id => {
+    const t = state.dry[id];
+
+    return !!t && Date.now() - t < DRY_RETRY_MS;
+};
+
 // --- Лицензии: платные против бесплатных ------------------------------------
 
-// Бесплатные лицензии карточек не дропают. Список закрытый; всё, что
-// не входит в него, считается платным. FamilyGroup (1025) тоже не даёт
-// карточек на этом аккаунте.
 const FREE_PAYMENT_METHODS = new Set([
     0,    // None
     16,   // HardwarePromo
@@ -175,7 +182,6 @@ const licPackageId = item => {
     return NaN;
 };
 
-// Журналы выдач конвейера: что было активировано бесплатно скриптами.
 const GRANT_FILES = [
     ['freepackages_state.json', 'processed', 'subs'],
     ['catchup_state.json', 'processed', 'subs'],
@@ -212,10 +218,6 @@ const pinfoPkgs = packages => new Promise((res, rej) =>
     })
 );
 
-// Платная лицензия = есть платный payment_method и НЕТ бесплатной
-// лицензии/выдачи на этот appid. Двойные лицензии исключаются из посева:
-// Steam может использовать бесплатную лицензию, и карточки не идут,
-// пока её не удалить через поддержку.
 const ensureLicenseMap = async () => {
     if (!user.steamID) {
         throw new Error('Сессия потеряна (steamID недоступен)');
@@ -240,7 +242,6 @@ const ensureLicenseMap = async () => {
         if (!licenseMap[subid]) {
             licenseMap[subid] = { pm, apps: null };
         } else {
-            // Всегда обновляем payment_method по текущей лицензии.
             licenseMap[subid].pm = pm;
         }
 
@@ -329,7 +330,6 @@ const ensureLicenseMap = async () => {
         if (!entry.paid) continue;
 
         if (entry.free) {
-            // Платная + бесплатная: НЕ сеем, пока бесплатную не удалили.
             doubles.push(id);
             continue;
         }
@@ -986,8 +986,6 @@ const sessionMain = async (resolve, myGen) => {
         }
     };
 
-    // Посев одной игры с проверкой значков каждые 15 минут.
-    // Если дроп появился раньше — выходим и идём в фазу фарма.
     const seedPhase = async badged => {
         const now = Date.now();
 
@@ -1003,6 +1001,7 @@ const sessionMain = async (resolve, myGen) => {
                 paidApps.has(id) &&
                 !badged.has(id) &&
                 !isStuck(id) &&
+                !isDry(id) &&
                 (!state.seeded[id] || now - state.seeded[id] > SEED_RETRY_MS))
             .sort((a, b) => {
                 const sa = state.seeded[a] || 0;
@@ -1016,11 +1015,12 @@ const sessionMain = async (resolve, myGen) => {
                 owned.has(id) &&
                 paidApps.has(id) &&
                 !badged.has(id) &&
-                !isStuck(id))
+                !isStuck(id) &&
+                !isDry(id))
             .length;
 
         console.log(
-            `Карточных игр без значка (платные): ${noBadge}, ` +
+            `Карточных игр без значка (платные, не сухие): ${noBadge}, ` +
             `кандидатов на посев сейчас: ${candidates.length}.`
         );
 
@@ -1055,12 +1055,15 @@ const sessionMain = async (resolve, myGen) => {
 
             let left = playMs;
             let dropSeen = false;
+            let completed = false;
 
             while (left > 0 && !outOfTime() && !blocked && !stale()) {
                 const chunk = Math.min(SEED_CHECK_MS, left);
 
                 await sleep(chunk);
                 left -= chunk;
+
+                if (left <= 0) completed = true;
 
                 if (stale()) break;
 
@@ -1091,6 +1094,16 @@ const sessionMain = async (resolve, myGen) => {
             if (stale()) break;
 
             state.seeded[id] = Date.now();
+
+            if (completed && !dropSeen) {
+                state.dry[id] = Date.now();
+
+                console.log(
+                    `Посев ${id} завершён без дропов — помечаю как «сухую» ` +
+                    `на ${Math.round(DRY_RETRY_MS / 86400000)} дней.`
+                );
+            }
+
             seeded += 1;
             saveState();
 
@@ -1183,6 +1196,7 @@ const main = async () => {
 
         state.seeded = fresh.seeded || {};
         state.stuck = fresh.stuck || {};
+        state.dry = fresh.dry || {};
         state.f2p = fresh.f2p || {};
         state.f2pChecked = fresh.f2pChecked || {};
 
