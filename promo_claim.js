@@ -1251,9 +1251,15 @@ const run = async () => {
         );
     }
 
-    if (!state.pending.length) {
-        state.since = currentChangeNumber;
-    } else {
+	if (gap > LOOKBACK_LIMIT) {
+		log(
+			`Окно ${gap} больше ${LOOKBACK_LIMIT} — ` +
+			'сдвигаю PICS-точку на текущий номер, старые изменения пропускаю.'
+		);
+
+		state.since = currentChangeNumber;
+		state.pending = [];
+	} else {
         log(
             `В очереди осталось ${state.pending.length} пакетов; ` +
             `точка PICS остаётся ${state.since}.`

@@ -491,10 +491,9 @@ const fetchPackageDetails = async subid => {
     return {
         ok: true,
         name: data.name || '',
-        isFree:
-            !!price &&
-            Number(price.final) === 0 &&
-            Number(price.initial) > 0
+		isFree:
+			!!price &&
+			Number(price.final) === 0
     };
 };
 
@@ -749,7 +748,11 @@ const run = async () => {
             activationQueue.push(subid);
             log(`Бесплатен сейчас: sub ${subid} — ${detail.name}.`);
         } else if (detail.ok) {
-            markProcessed(subid, 'paid_now', { name: detail.name });
+            markProcessed(subid, 'retry', {
+				tries: 0,
+				nextAttemptAt: Date.now() + 30 * 24 * 60 * 60 * 1000,
+				note: 'был платным при проверке'
+			});
         } else {
             // Странички нет — слепая попытка: Steam сам откажет,
             // если пакет не бесплатный. Это безопасно.
@@ -832,12 +835,18 @@ const run = async () => {
                 const tries = (record.tries || 0) + 1;
 
                 if (tries >= MAX_ATTEMPTS) {
-                    markProcessed(subid, 'failed', {
-                        note: message,
-                        tries
+                    const longDelay = 30 * 24 * 60 * 60 * 1000;
+
+                    markProcessed(subid, 'retry', {
+                        tries,
+                        nextAttemptAt: now + longDelay,
+                        note: `много временных ошибок: ${message}`
                     });
 
-                    log(`Сдался: sub ${subid} — ${message}.`);
+                    log(
+                        `Временные ошибки ${tries} раз — ` +
+                        `sub ${subid} отложен на 30 дней.`
+                    );
                 } else {
                     markProcessed(subid, 'retry', {
                         tries,

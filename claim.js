@@ -696,7 +696,7 @@ user.on('loggedOn', async () => {
             // Все запрошенные appid считаем обработанными:
             // выданные Steam — успешно, невыданные — недоступные
             // или не подлежащие повторной выдаче.
-            seen.apps.push(...toActivate);
+            seen.apps.push(...granted.apps);
         } else {
             console.log(
                 'Новых бесплатных игр не найдено.'

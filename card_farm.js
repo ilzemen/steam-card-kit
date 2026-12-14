@@ -1056,6 +1056,7 @@ const sessionMain = async (resolve, myGen) => {
             let left = playMs;
             let dropSeen = false;
             let completed = false;
+            let checkedOk = false;
 
             while (left > 0 && !outOfTime() && !blocked && !stale()) {
                 const chunk = Math.min(SEED_CHECK_MS, left);
@@ -1069,6 +1070,8 @@ const sessionMain = async (resolve, myGen) => {
 
                 try {
                     const badges = await getBadges();
+
+                    checkedOk = true;
 
                     if (badges.farms.length) {
                         dropSeen = true;
@@ -1095,7 +1098,7 @@ const sessionMain = async (resolve, myGen) => {
 
             state.seeded[id] = Date.now();
 
-            if (completed && !dropSeen) {
+            if (completed && !dropSeen && checkedOk) {
                 state.dry[id] = Date.now();
 
                 console.log(
