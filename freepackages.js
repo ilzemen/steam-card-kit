@@ -4,41 +4,10 @@
 // freepackages.js — полная зачистка списка бесплатных пакетов Steam
 // (эквивалент инструмента SteamDB freepackages, работающий без браузера).
 //
-// Почему не SteamDB напрямую: страница steamdb.info/freepackages отдаёт
-// таблицу только после входа через Steam, анонимно её не получить.
-// Вместо этого используется тот же источник данных — список пакетов
-// с GitHub (тот же, что в catchup.js; в базе 16k+ пакетов, которые
-// когда-либо были бесплатными).
-//
-// Алгоритм прогона:
-//   1. Вход по refresh token; список лицензий приходит по событию
-//      'licenses' (событие срабатывает при любом логоне, без pics-кэша;
-//      enablePicsCache здесь принципиально не включается: на большой
-//      библиотеке он тянет appinfo по всему каталогу и падает на
-//      известном баге steam-user с null-буферами пакетов).
-//      Первое событие после логона — вся библиотека; последующие —
-//      фактические выдачи лицензий (по ним подтверждаем активации).
-//   2. Загрузка списка пакетов (config.freePackagesListUrl или файл).
-//   3. Фильтрация: уже имеющиеся — вон; классификация остальных через
-//      анонимный packagedetails:
-//        - price.final === 0            -> очередь активации (бесплатно сейчас);
-//        - price.final > 0              -> пропущен (промо закончилось);
-//        - странички нет (success:false)-> очередь слепых попыток.
-//   4. Активация порцией (лимит за прогон по ВСЕМ попыткам, не только
-//      успешным), с паузами; состояние переживает прогоны в
-//      data/freepackages_state.json.
-//
-// Лимиты Steam: около 50 активаций в час (ASF держит 30 за 1,5 часа) —
-// поэтому за прогон делается не больше ACTIVATE_LIMIT_PER_RUN попыток.
-//
-// Lock: в файл пишется PID; при следующем запуске процесс под ним
-// проверяется через process.kill(pid, 0). Lock от мёртвого процесса
-// (kill -9, обрыв SSH) удаляется автоматически — ручная зачистка
-// не нужна; блокируется только живой свежий прогон.
-//
-// dataDirectory у скрипта собственный (data/freepackages): уникальный
-// machineID исключает LogonSessionReplaced при параллельных запусках
-// catchup/promo_claim на том же аккаунте.
+// Версия 1.1:
+//   Очередь теперь учитывает nextAttemptAt у статуса retry. Раньше
+//   отложенные пакеты попадали в проверку каждый прогон, из-за чего
+//   очередь почти не двигалась.
 //
 // Запуск: node freepackages.js
 
@@ -50,18 +19,14 @@ const SteamStore = require('steamstore');
 
 const DIR = __dirname;
 const DATA = path.join(DIR, 'data');
-// Собственная папка steam-user: уникальный machineID, чтобы сессия
-// не конфликтовала с catchup/promo_claim на том же аккаунте.
 const USER_DATA = path.join(DATA, 'freepackages');
 const TOKEN_FILE = path.join(DATA, 'token_freepackages.txt');
 const SHARED_TOKEN_FILE = path.join(DATA, 'refresh_token');
 
-// Свой токен на скрипт: общий refresh token вызывал замену
-// сессий (eresult 34) при одновременных входах. При первом
-// запуске копируем общий токен, дальше у каждого свой.
 if (!fs.existsSync(TOKEN_FILE) && fs.existsSync(SHARED_TOKEN_FILE)) {
     fs.copyFileSync(SHARED_TOKEN_FILE, TOKEN_FILE);
 }
+
 const STATE_FILE = path.join(DATA, 'freepackages_state.json');
 const LOCK_FILE = path.join(DATA, 'freepackages.lock');
 
@@ -110,8 +75,6 @@ if (!fs.existsSync(USER_DATA)) {
     fs.mkdirSync(USER_DATA, { recursive: true });
 }
 
-// Lock с проверкой живости процесса: блокирует только живой свежий
-// прогон; lock от умершего процесса удаляется без ручного вмешательства.
 let lockAlive = false;
 
 if (fs.existsSync(LOCK_FILE)) {
@@ -124,8 +87,6 @@ if (fs.existsSync(LOCK_FILE)) {
             process.kill(lockPid, 0);
             lockAlive = true;
         } catch (error) {
-            // ESRCH — процесса нет, lock мёртв; EPERM — процесс есть,
-            // но не наш, на всякий случай считаем живым.
             lockAlive = error.code === 'EPERM';
         }
     }
@@ -206,9 +167,19 @@ const formatTime = () => {
 const log = message =>
     console.log(`[${formatTime()}] ${message}`);
 
-// Сессия без pics-кэша: событие 'licenses' приходит при любом логоне,
-// а appinfo-каталог не запрашивается вовсе — краш steam-user на
-// пакетах с null-буфером становится недостижим.
+// Пакет готов к проверке:
+// - никогда не обрабатывался;
+// - retry, у которого nextAttemptAt уже наступил.
+// ok / paid_now / failed и будущие retry в очередь не попадают.
+const queueReady = subid => {
+    const record = state.processed[subid];
+
+    if (!record) return true;
+    if (record.status !== 'retry') return false;
+
+    return !record.nextAttemptAt || Date.now() >= record.nextAttemptAt;
+};
+
 const user = new SteamUser({
     dataDirectory: USER_DATA,
     renewRefreshTokens: true
@@ -233,8 +204,6 @@ user.on('refreshToken', token => {
     }
 });
 
-// Маппинг полей лицензии: steam-user отдает BigNum/строки/числа
-// в зависимости от версии, поэтому перебираем известные имена полей.
 const toNum = value => {
     if (value === null || value === undefined) {
         return NaN;
@@ -287,11 +256,9 @@ user.on('licenses', licenses => {
         .filter(subid => Number.isInteger(subid) && subid > 0);
 
     if (!initialLicensesLoaded) {
-        // Первое событие после логона — вся библиотека аккаунта.
         initialLicensesLoaded = true;
         ownedSubs = new Set(ids);
     } else {
-        // Последующие события — фактическая выдача лицензий.
         ids.forEach(subid => {
             ownedSubs.add(subid);
             grantedSubs.add(subid);
@@ -315,12 +282,6 @@ user.on('licenses', licenses => {
 });
 
 user.on('webSession', (sessionid, cookies) => {
-    // Фиксируем язык магазина: ответы addFreeLicense приходят на языке
-    // аккаунта, а классификация отказов (isTerminalError) опирается на
-    // формулировки. Убираем родную куку Steam_Language и ставим русскую —
-    // шаблоны классификатора работают на любом сервере. Страховка,
-    // если кука где-то не применилась (прокси, кэш), — английские
-    // дублёры в isTerminalError.
     const sessionCookies = (Array.isArray(cookies) ? cookies : [])
         .filter(cookie => !/^Steam_Language=/i.test(cookie));
 
@@ -359,7 +320,7 @@ const askCode = question => new Promise(resolve => {
 user.on('steamGuard', async (domain, callback, lastCodeWrong) => {
     if (!process.stdin.isTTY) {
         console.error(
-            'Нужен код Steam Guard, а запуск выполнен без терминала. ' +
+            'Нужен код Steam Guard, но запуск выполнен без терминала. ' +
             'Запустите node freepackages.js вручную.'
         );
 
@@ -395,8 +356,6 @@ const finish = message => {
 
 user.on('error', error => {
     if (error.eresult === 34) {
-        // LogonSessionReplaced: нас выкинул другой вход в тот же
-        // аккаунт. HTTP-сессия (cookies) жива — продолжаем прогон.
         log('Сессию Steam заменил другой вход; продолжаю по web cookies.');
 
         return;
@@ -430,7 +389,6 @@ const waitLicenses = async () => {
     }
 };
 
-// Анонимный магазинный запрос: без токенов, без cookies, без входа.
 const storeFetch = async relativePath => {
     const controller = new AbortController();
     const timer = setTimeout(
@@ -444,7 +402,7 @@ const storeFetch = async relativePath => {
             {
                 headers: {
                     Accept: 'application/json',
-                    'User-Agent': 'Mozilla/5.0 (X11; FreeBSD amd64) freepackages/1.0'
+                    'User-Agent': 'Mozilla/5.0 (X11; FreeBSD amd64) freepackages/1.1'
                 },
                 signal: controller.signal
             }
@@ -491,14 +449,12 @@ const fetchPackageDetails = async subid => {
     return {
         ok: true,
         name: data.name || '',
-		isFree:
-			!!price &&
-			Number(price.final) === 0
+        isFree:
+            !!price &&
+            Number(price.final) === 0
     };
 };
 
-// Толерантный парсер списка: JSON (subid в ключах или полях) и обычный
-// текст — числа в строках, в том числе через запятую.
 const extractSubIds = raw => {
     const out = new Set();
 
@@ -531,12 +487,10 @@ const extractSubIds = raw => {
         }
 
         if (item && typeof item === 'object') {
-            // {"1690860": "Название"} — subid в ключе объекта.
             for (const key of Object.keys(item)) {
                 push(key);
             }
 
-            // {subid: 123, ...} — subid в значении поля.
             for (const field of [
                 'subid',
                 'id',
@@ -569,8 +523,6 @@ const extractSubIds = raw => {
         }
     }
 
-    // Обычный текст: числа в строках, в том числе через запятую
-    // (1690860,1690910,1690920,...) — берём все числовые последовательности.
     raw.split(/\r?\n/).forEach(line => {
         (line.match(/\d+/g) || []).forEach(push);
     });
@@ -658,16 +610,10 @@ const run = async () => {
 
     const now = Date.now();
 
-    // Очередь с прошлого прогона: исключаем уже имеющиеся пакеты.
-    const queue = state.queue.filter(subid => {
-    if (ownedSubs.has(subid)) return false;
+    const queue = state.queue
+        .filter(subid => !ownedSubs.has(subid))
+        .filter(queueReady);
 
-    const record = state.processed[subid];
-
-    return !record || record.status === 'retry';
-	});
-
-    // Новые кандидаты из списка: не имею, не обработан, не в очереди.
     const toProcess = [...list].filter(subid => {
         if (ownedSubs.has(subid)) {
             return false;
@@ -694,7 +640,6 @@ const run = async () => {
         return false;
     });
 
-    // В начало ставим очередь с прошлого прогона, затем новые.
     const pending = [...new Set([...queue, ...toProcess])];
 
     log(
@@ -748,14 +693,8 @@ const run = async () => {
             activationQueue.push(subid);
             log(`Бесплатен сейчас: sub ${subid} — ${detail.name}.`);
         } else if (detail.ok) {
-            markProcessed(subid, 'retry', {
-				tries: 0,
-				nextAttemptAt: Date.now() + 30 * 24 * 60 * 60 * 1000,
-				note: 'был платным при проверке'
-			});
+            markProcessed(subid, 'paid_now', { name: detail.name });
         } else {
-            // Странички нет — слепая попытка: Steam сам откажет,
-            // если пакет не бесплатный. Это безопасно.
             activationQueue.push(subid);
         }
 
@@ -769,18 +708,12 @@ const run = async () => {
         await sleep(STORE_PAUSE_MS);
     }
 
-    state.queue = [...new Set(state.queue)].filter(subid => {
-    if (ownedSubs.has(subid)) return false;
+    state.queue = [...new Set(state.queue)]
+        .filter(subid => !ownedSubs.has(subid))
+        .filter(queueReady);
 
-    const record = state.processed[subid];
-
-    return !record || record.status === 'retry';
-	});
     saveState();
 
-    // Активация: до ACTIVATE_LIMIT_PER_RUN попыток за прогон —
-    // считаются все попытки, не только успешные, иначе прогон
-    // на очереди из одних отказов растягивается на полчаса.
     let activated = 0;
     let attempts = 0;
 
@@ -810,9 +743,6 @@ const run = async () => {
                 (result.error && result.error.message) || ''
             );
 
-            // Steam может выдать лицензию, но прислать не-JSON ответ —
-            // steamstore оборачивает это в «Malformed response».
-            // Даём событию licenses время дойти и проверяем факт выдачи.
             await sleep(LICENSE_CONFIRMATION_WAIT_MS);
 
             if (grantedSubs.has(subid)) {
