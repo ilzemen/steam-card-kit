@@ -1,7 +1,12 @@
 #!/usr/bin/env node
 'use strict';
 
-// card_farm.js — фарм карточек Steam на headless-сервере. Версия 6.7.
+// card_farm.js — фарм карточек Steam на headless-сервере. Версия 6.8.
+//
+// Отличия от 6.7:
+//   1. Перед пометкой игры «сухой» проверяется реальный прирост playtime.
+//      Если игра не запустилась и playtime вырос меньше чем на 30 минут,
+//      «сухой» она не становится — повтор через 3 дня.
 //
 // Отличия от 6.6:
 //   1. Добавлен state.dry — игры, которые уже отдали все карточки.
@@ -57,6 +62,10 @@ const MAX_RUNTIME_MS = 7 * 60 * 60 * 1000;
 // Посев: одна игра за раз. 2 часа, проверка значков каждые 15 минут.
 const SEED_PLAY_MS = 120 * 60 * 1000;
 const SEED_CHECK_MS = 15 * 60 * 1000;
+
+// Минимальный реальный прирост playtime за посев, чтобы считать игру
+// действительно запущенной и помечать её «сухой».
+const MIN_SEED_PLAYTIME_MIN = 30;
 
 // Если за столько опросов подряд дропов нет — временный чёрный список.
 const STUCK_POLLS = 4;
@@ -1046,6 +1055,12 @@ const sessionMain = async (resolve, myGen) => {
                 break;
             }
 
+            let beforePlaytime = null;
+
+            try {
+                beforePlaytime = await getPlaytime(id);
+            } catch { /* не критично */ }
+
             user.gamesPlayed([id]);
 
             console.log(
@@ -1096,30 +1111,51 @@ const sessionMain = async (resolve, myGen) => {
 
             if (stale()) break;
 
+            let afterPlaytime = null;
+
+            try {
+                afterPlaytime = await getPlaytime(id);
+            } catch { /* не критично */ }
+
+            if (afterPlaytime !== null) {
+                console.log(
+                    `playtime ${id}: ${afterPlaytime.total} мин ` +
+                    `(за 2 недели: ${afterPlaytime.recent}).`
+                );
+            }
+
+            const playedDelta =
+                beforePlaytime !== null && afterPlaytime !== null
+                    ? afterPlaytime.total - beforePlaytime.total
+                    : null;
+
             state.seeded[id] = Date.now();
 
             if (completed && !dropSeen && checkedOk) {
-                state.dry[id] = Date.now();
+                if (playedDelta === null) {
+                    console.log(
+                        `Посев ${id}: не удалось проверить playtime — ` +
+                        '«сухой» не помечаю, повтор через 3 дня.'
+                    );
+                } else if (playedDelta < MIN_SEED_PLAYTIME_MIN) {
+                    console.log(
+                        `Посев ${id}: playtime вырос всего на ` +
+                        `${playedDelta} мин (нужно ${MIN_SEED_PLAYTIME_MIN}) — ` +
+                        'игра не запустилась, «сухой» не помечаю. ' +
+                        'Повтор через 3 дня.'
+                    );
+                } else {
+                    state.dry[id] = Date.now();
 
-                console.log(
-                    `Посев ${id} завершён без дропов — помечаю как «сухую» ` +
-                    `на ${Math.round(DRY_RETRY_MS / 86400000)} дней.`
-                );
+                    console.log(
+                        `Посев ${id} завершён без дропов — помечаю как «сухую» ` +
+                        `на ${Math.round(DRY_RETRY_MS / 86400000)} дней.`
+                    );
+                }
             }
 
             seeded += 1;
             saveState();
-
-            try {
-                const pt = await getPlaytime(id);
-
-                if (pt !== null) {
-                    console.log(
-                        `playtime ${id}: ${pt.total} мин ` +
-                        `(за 2 недели: ${pt.recent}).`
-                    );
-                }
-            } catch { /* не критично */ }
 
             if (dropSeen) return seeded;
         }
