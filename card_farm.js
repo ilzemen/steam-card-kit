@@ -1,7 +1,13 @@
 #!/usr/bin/env node
 'use strict';
 
-// card_farm.js — фарм карточек Steam на headless-сервере. Версия 6.8.
+// card_farm.js — фарм карточек Steam на headless-сервере. Версия 6.9.
+//
+// Отличия от 6.8:
+//   1. Перед посевом игра проверяется через магазин (appdetails, категория 29
+//      «Steam Trading Cards»). Игры без карточек не сеются.
+//      Результат кэшируется в state.cards; запросы идут не чаще раза в 4 с,
+//      при 429/403 или серии пустых ответов — пауза 6 минут.
 //
 // Отличия от 6.7:
 //   1. Перед пометкой игры «сухой» проверяется реальный прирост playtime.
@@ -132,6 +138,7 @@ state.stuck = state.stuck || {};
 state.dry = state.dry || {};
 state.f2p = state.f2p || {};
 state.f2pChecked = state.f2pChecked || {};
+state.cards = state.cards || {};
 
 const saveState = () => writeJSON(STATE_FILE, state);
 
@@ -552,6 +559,118 @@ const checkIsFree = appid => new Promise(resolve => {
     req.on('error', () => resolve(null));
 });
 
+// --- Проверка «есть ли у игры карточки» через магазин (кэш в state.cards) ---
+
+const CARDS_TRUE_TTL_MS = 365 * 24 * 60 * 60 * 1000;
+const CARDS_FALSE_TTL_MS = 60 * 24 * 60 * 60 * 1000;
+const CARDS_UNKNOWN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const APPDETAILS_GAP_MS = 4000;
+const APPDETAILS_BLOCK_MS = 6 * 60 * 1000;
+
+let lastCardCheckAt = 0;
+let cardCheckBlockedUntil = 0;
+let cardUnknownStreak = 0;
+let cardChecksDone = 0;
+
+const fetchHasCards = appid => new Promise(resolve => {
+    const url =
+        'https://store.steampowered.com/api/appdetails?appids=' + appid +
+        '&cc=us&l=english';
+
+    const req = https.get(url, r => {
+        if (r.statusCode === 429 || r.statusCode === 403) {
+            r.resume();
+            return resolve({ limited: true });
+        }
+
+        if (r.statusCode !== 200) {
+            r.resume();
+            return resolve({ unknown: true });
+        }
+
+        let body = '';
+
+        r.on('data', d => body += d);
+        r.on('end', () => {
+            try {
+                const info = JSON.parse(body)[String(appid)];
+
+                if (!info || !info.success || !info.data) {
+                    return resolve({ unknown: true });
+                }
+
+                const cats = info.data.categories || [];
+
+                resolve({ has: cats.some(c => Number(c.id) === 29) });
+            } catch {
+                resolve({ unknown: true });
+            }
+        });
+    });
+
+    req.setTimeout(20000, () => {
+        req.destroy();
+        resolve({ unknown: true });
+    });
+
+    req.on('error', () => resolve({ unknown: true }));
+});
+
+// true / false / null (неизвестно) / 'limited' (упёрлись в лимит магазина)
+const cardFlag = async id => {
+    const rec = state.cards[id];
+
+    if (rec) {
+        const ttl = rec.v === true
+            ? CARDS_TRUE_TTL_MS
+            : rec.v === false ? CARDS_FALSE_TTL_MS : CARDS_UNKNOWN_TTL_MS;
+
+        if (Date.now() - rec.t < ttl) return rec.v;
+    }
+
+    if (Date.now() < cardCheckBlockedUntil) return 'limited';
+
+    const wait = lastCardCheckAt + APPDETAILS_GAP_MS - Date.now();
+
+    if (wait > 0) await sleep(wait);
+
+    lastCardCheckAt = Date.now();
+
+    const r = await fetchHasCards(id);
+
+    if (r.limited) {
+        cardCheckBlockedUntil = Date.now() + APPDETAILS_BLOCK_MS;
+        console.log('Магазин ограничил частоту запросов — пауза 6 минут.');
+
+        return 'limited';
+    }
+
+    if (r.unknown) {
+        cardUnknownStreak++;
+        state.cards[id] = { v: null, t: Date.now() };
+
+        if (cardUnknownStreak >= 5) {
+            cardUnknownStreak = 0;
+            cardCheckBlockedUntil = Date.now() + APPDETAILS_BLOCK_MS;
+            console.log(
+                'Пять пустых ответов подряд — похоже на лимит, пауза 6 минут.'
+            );
+
+            return 'limited';
+        }
+
+        return null;
+    }
+
+    cardUnknownStreak = 0;
+    state.cards[id] = { v: r.has, t: Date.now() };
+    cardChecksDone++;
+
+    if (cardChecksDone % 20 === 0) saveState();
+
+    return r.has;
+};
+
 const getBadges = async () => {
     if (!user.steamID) {
         throw new Error('Сессия потеряна (steamID недоступен)');
@@ -907,6 +1026,8 @@ const sessionMain = async (resolve, myGen) => {
             `посеяно игр ${sessionSeeded}.`
         );
 
+        saveState();
+
         try {
             user.gamesPlayed([]);
         } catch { /* уже вышли */ }
@@ -1011,6 +1132,8 @@ const sessionMain = async (resolve, myGen) => {
                 !badged.has(id) &&
                 !isStuck(id) &&
                 !isDry(id) &&
+                !(state.cards[id] && state.cards[id].v === false &&
+                  Date.now() - state.cards[id].t < CARDS_FALSE_TTL_MS) &&
                 (!state.seeded[id] || now - state.seeded[id] > SEED_RETRY_MS))
             .sort((a, b) => {
                 const sa = state.seeded[a] || 0;
@@ -1025,12 +1148,14 @@ const sessionMain = async (resolve, myGen) => {
                 paidApps.has(id) &&
                 !badged.has(id) &&
                 !isStuck(id) &&
-                !isDry(id))
+                !isDry(id) &&
+                !(state.cards[id] && state.cards[id].v === false &&
+                  Date.now() - state.cards[id].t < CARDS_FALSE_TTL_MS))
             .length;
 
         console.log(
-            `Карточных игр без значка (платные, не сухие): ${noBadge}, ` +
-            `кандидатов на посев сейчас: ${candidates.length}.`
+            `Карточных игр без значка (платные, не сухие, не отсеянные): ` +
+            `${noBadge}, кандидатов на посев сейчас: ${candidates.length}.`
         );
 
         if (!candidates.length) return 0;
@@ -1039,6 +1164,19 @@ const sessionMain = async (resolve, myGen) => {
 
         for (const id of candidates) {
             if (outOfTime() || blocked || exiting || stale()) break;
+
+            let cardsFlag;
+
+            do {
+                cardsFlag = await cardFlag(id);
+
+                if (cardsFlag === 'limited') await sleep(APPDETAILS_BLOCK_MS);
+            } while (
+                cardsFlag === 'limited' &&
+                !outOfTime() && !blocked && !exiting && !stale()
+            );
+
+            if (cardsFlag !== true) continue;
 
             const remainingMs = Math.min(
                 stopAt,
@@ -1160,6 +1298,8 @@ const sessionMain = async (resolve, myGen) => {
             if (dropSeen) return seeded;
         }
 
+        saveState();
+
         return seeded;
     };
 
@@ -1188,7 +1328,15 @@ const sessionMain = async (resolve, myGen) => {
             return;
         }
 
+        const before = sessionSeeded;
+
         sessionSeeded += await seedPhase(badges.badged);
+
+        if (sessionSeeded === before && !seedCapped) {
+            finish('Подходящих для посева игр не осталось.');
+
+            return;
+        }
     }
 
     finish(
@@ -1238,6 +1386,7 @@ const main = async () => {
         state.dry = fresh.dry || {};
         state.f2p = fresh.f2p || {};
         state.f2pChecked = fresh.f2pChecked || {};
+        state.cards = fresh.cards || {};
 
         try {
             user.logOff();
@@ -1254,4 +1403,7 @@ const main = async () => {
     process.exit(1);
 };
 
-main();
+main().then(() => process.exit(0)).catch(e => {
+    console.error('Необработанная ошибка:', e && e.message);
+    process.exit(1);
+});
