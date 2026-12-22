@@ -520,7 +520,7 @@ user.on('loggedOn', async () => {
             ...freePackages
         ];
 
-        const appids = new Set(manual.apps);
+        const appids = new Set([...manual.apps, ...(seen.pending || [])]);
 
         for (const part of chunk(wantPackages, 500)) {
             console.log(
@@ -703,7 +703,7 @@ user.on('loggedOn', async () => {
             );
         }
 
-        console.log('Этап 6: обновление прогресса...');
+        seen.pending = activateList.slice(50); console.log('Этап 6: обновление прогресса...');
 
         // Приложения из библиотеки тоже считаем обработанными,
         // чтобы бесплатные пакеты с ними закрывались и не проверялись снова.
