@@ -52,8 +52,8 @@ Example schedule (root crontab, adjust paths; on FreeBSD cron has an empty PATH,
     10 8,12,16,20 * * * /usr/bin/lockf -t 3600 /tmp/steam.lock /usr/local/bin/node /path/card_trade.js >> /path/card_trade.log 2>&1
     5 11 * * *    /usr/bin/lockf -t 3600 /tmp/steam.lock /usr/local/bin/node /path/catchup.js >> /path/catchup.log 2>&1
     30 9 * * 1    /usr/bin/lockf -t 3600 /tmp/steam.lock /usr/local/bin/node /path/owned_export.js >> /path/owned_export.log 2>&1
-    0 10,19,22 * * * /usr/bin/lockf -t 3600 /tmp/steam.lock /usr/local/bin/node /path/promo_claim.js >> /path/promo_claim.log 2>&1
-    35 7,8,11-18,20-21,23 * * * /usr/bin/lockf -t 3600 /tmp/steam.lock /usr/local/bin/node /path/freepackages.js >> /path/freepackages.log 2>&1
+    0 */2 * * *    /usr/bin/lockf -t 3600 /tmp/steam.lock /usr/local/bin/node /path/promo_claim.js >> /path/promo_claim.log 2>&1
+    35 7,8,11-18,20-21,23    * * * /usr/bin/lockf -t 3600 /tmp/steam.lock /usr/local/bin/node /path/freepackages.js >> /path/freepackages.log 2>&1
 
 
 The farm runs nightly at 00:00 and stops itself at 06:30. owned_export is deliberately scheduled outside the farm window (a separate login in the same account kicks the farm session with LogonSessionReplaced). card_trade uses a lock file, so parallel launches are safe.
