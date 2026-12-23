@@ -965,7 +965,7 @@ const run = async () => {
         .slice(0, STORE_CHECK_LIMIT_PER_RUN);
 
     const remainder = queue.filter(
-        subid => !toCheck.includes(subid)
+        subid => !toCheck.includes(subid) && !freshChecked.has(subid)
     );
 
     state.pending = remainder;
@@ -1258,7 +1258,6 @@ const run = async () => {
 		);
 
 		state.since = currentChangeNumber;
-		state.pending = [];
 	} else {
         log(
             `В очереди осталось ${state.pending.length} пакетов; ` +
@@ -1266,7 +1265,7 @@ const run = async () => {
         );
     }
 
-    state.lastRun = Date.now();
+    state.since = currentChangeNumber; state.lastRun = Date.now();
     saveState();
 
     finish('Готово.');
