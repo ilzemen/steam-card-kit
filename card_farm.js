@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 'use strict';
 
-// card_farm.js — фарм карточек Steam на headless-сервере. Версия 6.9.
+// card_farm.js — фарм карточек Steam на headless-сервере. Версия 6.9.1.
 //
 // Отличия от 6.8:
 //   1. Перед посевом игра проверяется через магазин (appdetails, категория 29
@@ -560,19 +560,40 @@ const checkIsFree = appid => new Promise(resolve => {
 });
 
 // --- Проверка «есть ли у игры карточки» через магазин (кэш в state.cards) ---
+// Проверка — только фильтр-подсказка. Любая неопределённость (сеть, лимит,
+// смена формата ответа) даёт «неизвестно», и игра сеется как в v6.8.
+// Отрицательный вердикт выносится лишь при валидном ответе и после успешной
+// канарейки: эталонные игры с карточками должны давать категорию 29.
 
 const CARDS_TRUE_TTL_MS = 365 * 24 * 60 * 60 * 1000;
 const CARDS_FALSE_TTL_MS = 60 * 24 * 60 * 60 * 1000;
 const CARDS_UNKNOWN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const APPDETAILS_GAP_MS = 4000;
-const APPDETAILS_BLOCK_MS = 6 * 60 * 1000;
+const CARD_OFF_MS = 60 * 60 * 1000;
+const CARD_CANARY_APPS = [620, 570, 550];
+const CARD_FALSE_STREAK_RECHECK = 10;
+const CARD_BAD_LIMIT = 3;
+const CARD_TRANSIENT_LIMIT = 5;
 
 let lastCardCheckAt = 0;
-let cardCheckBlockedUntil = 0;
-let cardUnknownStreak = 0;
+let cardCheckerOk = false;
+let cardCheckerOffUntil = 0;
+let cardTransientStreak = 0;
+let cardBadStreak = 0;
+let cardFalseStreak = 0;
 let cardChecksDone = 0;
+const sessionFalseIds = [];
 
 const fetchHasCards = appid => new Promise(resolve => {
+    let done = false;
+
+    const end = v => {
+        if (!done) {
+            done = true;
+            resolve(v);
+        }
+    };
+
     const url =
         'https://store.steampowered.com/api/appdetails?appids=' + appid +
         '&cc=us&l=english';
@@ -580,44 +601,131 @@ const fetchHasCards = appid => new Promise(resolve => {
     const req = https.get(url, r => {
         if (r.statusCode === 429 || r.statusCode === 403) {
             r.resume();
-            return resolve({ limited: true });
+            return end({ limited: true });
         }
 
         if (r.statusCode !== 200) {
             r.resume();
-            return resolve({ unknown: true });
+            return end({ transient: true });
         }
 
         let body = '';
 
-        r.on('data', d => body += d);
-        r.on('end', () => {
-            try {
-                const info = JSON.parse(body)[String(appid)];
+        r.setEncoding('utf8');
+        r.on('data', d => {
+            body += d;
 
-                if (!info || !info.success || !info.data) {
-                    return resolve({ unknown: true });
-                }
-
-                const cats = info.data.categories || [];
-
-                resolve({ has: cats.some(c => Number(c.id) === 29) });
-            } catch {
-                resolve({ unknown: true });
+            if (body.length > 5000000) {
+                req.destroy();
+                end({ transient: true });
             }
+        });
+        r.on('error', () => end({ transient: true }));
+        r.on('end', () => {
+            let parsed;
+
+            try {
+                parsed = JSON.parse(body);
+            } catch {
+                return end({ badShape: true });
+            }
+
+            const info = parsed && typeof parsed === 'object'
+                ? parsed[String(appid)]
+                : null;
+
+            if (!info || typeof info !== 'object') {
+                return end({ badShape: true });
+            }
+
+            if (info.success === false) return end({ noData: true });
+
+            const data = info.data;
+
+            if (info.success !== true || !data || typeof data !== 'object') {
+                return end({ badShape: true });
+            }
+
+            const cats = data.categories;
+
+            if (
+                !Array.isArray(cats) || !cats.length ||
+                !cats.every(c => c && Number.isFinite(Number(c.id)))
+            ) {
+                return end({ badShape: true });
+            }
+
+            end({ has: cats.some(c => Number(c.id) === 29) });
         });
     });
 
     req.setTimeout(20000, () => {
         req.destroy();
-        resolve({ unknown: true });
+        end({ transient: true });
     });
 
-    req.on('error', () => resolve({ unknown: true }));
+    req.on('error', () => end({ transient: true }));
 });
 
-// true / false / null (неизвестно) / 'limited' (упёрлись в лимит магазина)
-const cardFlag = async id => {
+const cardRequest = async appid => {
+    const wait = lastCardCheckAt + APPDETAILS_GAP_MS - Date.now();
+
+    if (wait > 0) await sleep(wait);
+
+    lastCardCheckAt = Date.now();
+
+    return fetchHasCards(appid);
+};
+
+const disableCardChecker = reason => {
+    cardCheckerOk = false;
+    cardCheckerOffUntil = Date.now() + CARD_OFF_MS;
+    cardTransientStreak = 0;
+    cardBadStreak = 0;
+    cardFalseStreak = 0;
+
+    let rolled = 0;
+
+    for (const id of sessionFalseIds) {
+        if (state.cards[id] && state.cards[id].v === false) {
+            delete state.cards[id];
+            rolled++;
+        }
+    }
+
+    sessionFalseIds.length = 0;
+    saveState();
+
+    console.warn(
+        `Проверка карточек через магазин отключена на час: ${reason}. ` +
+        'Посев идёт без неё (как в v6.8)' +
+        (rolled ? `; отменено отрицательных вердиктов: ${rolled}` : '') + '.'
+    );
+};
+
+const runCardCanary = async () => {
+    let sawValid = false;
+
+    for (const id of CARD_CANARY_APPS) {
+        const r = await cardRequest(id);
+
+        if (r.limited) {
+            return { ok: false, reason: 'магазин ограничивает запросы (429/403)' };
+        }
+
+        if (r.has === true) return { ok: true };
+        if (r.has === false) sawValid = true;
+    }
+
+    return {
+        ok: false,
+        reason: sawValid
+            ? 'у эталонных игр нет категории 29 — вероятно, магазин сменил формат'
+            : 'магазин недоступен или ответ нераспознан'
+    };
+};
+
+const cardFlagInner = async id => {
     const rec = state.cards[id];
 
     if (rec) {
@@ -628,47 +736,95 @@ const cardFlag = async id => {
         if (Date.now() - rec.t < ttl) return rec.v;
     }
 
-    if (Date.now() < cardCheckBlockedUntil) return 'limited';
+    if (Date.now() < cardCheckerOffUntil) return null;
 
-    const wait = lastCardCheckAt + APPDETAILS_GAP_MS - Date.now();
+    if (!cardCheckerOk) {
+        const c = await runCardCanary();
 
-    if (wait > 0) await sleep(wait);
+        if (!c.ok) {
+            disableCardChecker(c.reason);
 
-    lastCardCheckAt = Date.now();
+            return null;
+        }
 
-    const r = await fetchHasCards(id);
-
-    if (r.limited) {
-        cardCheckBlockedUntil = Date.now() + APPDETAILS_BLOCK_MS;
-        console.log('Магазин ограничил частоту запросов — пауза 6 минут.');
-
-        return 'limited';
+        cardCheckerOk = true;
+        console.log('Проверка карточек через магазин: канарейка пройдена.');
     }
 
-    if (r.unknown) {
-        cardUnknownStreak++;
-        state.cards[id] = { v: null, t: Date.now() };
+    const r = await cardRequest(id);
 
-        if (cardUnknownStreak >= 5) {
-            cardUnknownStreak = 0;
-            cardCheckBlockedUntil = Date.now() + APPDETAILS_BLOCK_MS;
-            console.log(
-                'Пять пустых ответов подряд — похоже на лимит, пауза 6 минут.'
-            );
+    if (r.limited) {
+        disableCardChecker('магазин ограничивает запросы (429/403)');
 
-            return 'limited';
+        return null;
+    }
+
+    if (r.transient) {
+        if (++cardTransientStreak >= CARD_TRANSIENT_LIMIT) {
+            disableCardChecker('серия сбоев сети/магазина');
         }
 
         return null;
     }
 
-    cardUnknownStreak = 0;
+    if (r.badShape) {
+        if (++cardBadStreak >= CARD_BAD_LIMIT) {
+            disableCardChecker('ответ магазина в неожиданном формате');
+        }
+
+        return null;
+    }
+
+    cardTransientStreak = 0;
+    cardBadStreak = 0;
+
+    if (r.noData) {
+        state.cards[id] = { v: null, t: Date.now() };
+
+        return null;
+    }
+
     state.cards[id] = { v: r.has, t: Date.now() };
     cardChecksDone++;
 
     if (cardChecksDone % 20 === 0) saveState();
 
-    return r.has;
+    if (r.has) {
+        cardFalseStreak = 0;
+        sessionFalseIds.length = 0;
+
+        return true;
+    }
+
+    sessionFalseIds.push(id);
+
+    if (++cardFalseStreak >= CARD_FALSE_STREAK_RECHECK) {
+        const c = await runCardCanary();
+
+        if (!c.ok) {
+            disableCardChecker(c.reason);
+
+            return null;
+        }
+
+        cardFalseStreak = 0;
+        sessionFalseIds.length = 0;
+    }
+
+    console.log(`Магазин: у appid ${id} нет карточек — пропускаю.`);
+
+    return false;
+};
+
+// true / false / null. Любая ошибка внутри — null (сеем как раньше).
+const cardFlag = async id => {
+    try {
+        return await cardFlagInner(id);
+    } catch (e) {
+        console.warn(`Проверка карточек дала сбой (${e.message}) — сею без неё.`);
+
+        return null;
+    }
 };
 
 const getBadges = async () => {
@@ -1165,18 +1321,16 @@ const sessionMain = async (resolve, myGen) => {
         for (const id of candidates) {
             if (outOfTime() || blocked || exiting || stale()) break;
 
-            let cardsFlag;
+            let cardsFlag = null;
 
-            do {
+            try {
                 cardsFlag = await cardFlag(id);
+            } catch (e) {
+                console.warn(`Проверка карточек не сработала (${e.message}) — сею без неё.`);
+            }
 
-                if (cardsFlag === 'limited') await sleep(APPDETAILS_BLOCK_MS);
-            } while (
-                cardsFlag === 'limited' &&
-                !outOfTime() && !blocked && !exiting && !stale()
-            );
-
-            if (cardsFlag !== true) continue;
+            // Пропуск только при явном false; true и null (неизвестно) — сеем.
+            if (cardsFlag === false) continue;
 
             const remainingMs = Math.min(
                 stopAt,
