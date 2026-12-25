@@ -655,7 +655,7 @@ const fetchHasCards = appid => new Promise(resolve => {
                 return end({ badShape: true });
             }
 
-            end({ has: cats.some(c => Number(c.id) === 29) });
+            end({ has: ["dlc","demo","music","video","advertising","mod","hardware"].includes(String(data.type || "").toLowerCase()) ? false : cats.some(c => Number(c.id) === 29) });
         });
     });
 

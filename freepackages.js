@@ -151,6 +151,7 @@ const state = readJSON(STATE_FILE, {
 
 state.processed = state.processed || {};
 state.queue = Array.isArray(state.queue) ? state.queue : [];
+state.noPage = state.noPage || {};
 
 const saveState = () => writeJSON(STATE_FILE, state);
 
@@ -670,6 +671,11 @@ const run = async () => {
             break;
         }
 
+        if (state.noPage[subid]) {
+            activationQueue.push(subid);
+            continue;
+        }
+
         const detail = await fetchPackageDetails(subid);
 
         if (detail.status === 429) {
@@ -695,6 +701,7 @@ const run = async () => {
         } else if (detail.ok) {
             markProcessed(subid, 'paid_now', { name: detail.name });
         } else {
+            if (detail.noPage) state.noPage[subid] = Date.now();
             activationQueue.push(subid);
         }
 
