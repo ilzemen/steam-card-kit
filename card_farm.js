@@ -139,6 +139,7 @@ state.dry = state.dry || {};
 state.f2p = state.f2p || {};
 state.f2pChecked = state.f2pChecked || {};
 state.cards = state.cards || {};
+state.drops = state.drops || {};
 
 const saveState = () => writeJSON(STATE_FILE, state);
 
@@ -827,6 +828,166 @@ const cardFlag = async id => {
     }
 };
 
+// --- Страница карточек: остались ли дропы (кэш в state.drops) ---
+// Пропуск только при явной надписи «No card drops remaining».
+// Всё остальное (нет cookies, 429, чужая вёрстка) = «неизвестно» = сеем.
+
+const DROPS_NONE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const DROPS_HAS_TTL_MS = 12 * 60 * 60 * 1000;
+const DROPS_GAP_MS = 4000;
+
+let webCookies = null;
+let dropsOffUntil = 0;
+let dropsUnknownStreak = 0;
+let lastDropsAt = 0;
+
+const ensureWebCookies = async () => {
+    if (webCookies) return true;
+
+    try {
+        user.webLogOn();
+    } catch {
+        return false;
+    }
+
+    for (let i = 0; i < 60 && !webCookies; i++) await sleep(500);
+
+    return !!webCookies;
+};
+
+const fetchDropsPage = appid => new Promise(resolve => {
+    const sid = user.steamID && user.steamID.getSteamID64();
+
+    if (!sid || !webCookies) return resolve({ unknown: true });
+
+    const cookie = webCookies
+        .map(c => String(c).split(';')[0])
+        .filter(c => !/^Steam_Language=/i.test(c))
+        .concat('Steam_Language=english')
+        .join('; ');
+
+    let done = false;
+
+    const end = v => {
+        if (!done) {
+            done = true;
+            resolve(v);
+        }
+    };
+
+    const req = https.get({
+        hostname: 'steamcommunity.com',
+        path: `/profiles/${sid}/gamecards/${appid}/?l=english`,
+        headers: {
+            Cookie: cookie,
+            'Accept-Language': 'en',
+            'User-Agent': 'Mozilla/5.0 (X11; FreeBSD amd64) card_farm/6.9'
+        }
+    }, r => {
+        if (r.statusCode === 429) {
+            r.resume();
+            return end({ limited: true });
+        }
+
+        if (r.statusCode !== 200) {
+            r.resume();
+            return end({ unknown: true });
+        }
+
+        let body = '';
+
+        r.setEncoding('utf8');
+        r.on('data', d => {
+            body += d;
+
+            if (body.length > 3000000) {
+                req.destroy();
+                end({ unknown: true });
+            }
+        });
+        r.on('error', () => end({ unknown: true }));
+        r.on('end', () => {
+            if (/No card drops remaining/i.test(body)) {
+                return end({ none: true });
+            }
+
+            const m = body.match(/(\d+)\s+card drops?\s+remaining/i);
+
+            end(m ? { left: Number(m[1]) } : { unknown: true });
+        });
+    });
+
+    req.setTimeout(20000, () => {
+        req.destroy();
+        end({ unknown: true });
+    });
+
+    req.on('error', () => end({ unknown: true }));
+});
+
+// true — дропы есть, false — дропов нет, null — неизвестно (сеем как раньше).
+const dropsLeft = async id => {
+    try {
+        const rec = state.drops[id];
+
+        if (rec) {
+            const ttl = rec.v === false ? DROPS_NONE_TTL_MS : DROPS_HAS_TTL_MS;
+
+            if (Date.now() - rec.t < ttl) return rec.v;
+        }
+
+        if (Date.now() < dropsOffUntil) return null;
+
+        if (!(await ensureWebCookies())) {
+            dropsOffUntil = Date.now() + 60 * 60 * 1000;
+            console.log('Web-сессия недоступна — проверка страницы карточек отключена на час.');
+
+            return null;
+        }
+
+        const wait = lastDropsAt + DROPS_GAP_MS - Date.now();
+
+        if (wait > 0) await sleep(wait);
+
+        lastDropsAt = Date.now();
+
+        const r = await fetchDropsPage(id);
+
+        if (r.limited) {
+            dropsOffUntil = Date.now() + 30 * 60 * 1000;
+            console.log('Страница карточек: 429 — проверка отключена на 30 минут.');
+
+            return null;
+        }
+
+        if (r.none) {
+            dropsUnknownStreak = 0;
+            state.drops[id] = { v: false, t: Date.now() };
+
+            return false;
+        }
+
+        if (r.left !== undefined) {
+            dropsUnknownStreak = 0;
+            state.drops[id] = { v: true, t: Date.now() };
+
+            return true;
+        }
+
+        if (++dropsUnknownStreak >= 5) {
+            dropsUnknownStreak = 0;
+            dropsOffUntil = Date.now() + 60 * 60 * 1000;
+            console.log('Страница карточек не распознаётся — проверка отключена на час.');
+        }
+
+        return null;
+    } catch (e) {
+        console.warn(`Проверка страницы карточек дала сбой (${e.message}).`);
+
+        return null;
+    }
+};
+
 const getBadges = async () => {
     if (!user.steamID) {
         throw new Error('Сессия потеряна (steamID недоступен)');
@@ -973,6 +1134,10 @@ user.on('refreshToken', token => {
     fs.writeFileSync(TOKEN_FILE, token);
 
     console.log('Refresh token сохранён.');
+});
+
+user.on('webSession', (sid, cookies) => {
+    webCookies = Array.isArray(cookies) ? cookies : null;
 });
 
 const askCode = question => new Promise(resolve => {
@@ -1332,6 +1497,20 @@ const sessionMain = async (resolve, myGen) => {
             // Пропуск только при явном false; true и null (неизвестно) — сеем.
             if (cardsFlag === false) continue;
 
+            const dropsFlag = await dropsLeft(id);
+
+            if (dropsFlag === false) {
+                state.dry[id] = Date.now();
+                saveState();
+
+                console.log(
+                    `Страница карточек: у appid ${id} дропов не осталось — ` +
+                    'пропускаю, «сухая» на 90 дней.'
+                );
+
+                continue;
+            }
+
             const remainingMs = Math.min(
                 stopAt,
                 startedAt + MAX_RUNTIME_MS
@@ -1541,6 +1720,7 @@ const main = async () => {
         state.f2p = fresh.f2p || {};
         state.f2pChecked = fresh.f2pChecked || {};
         state.cards = fresh.cards || {};
+        state.drops = fresh.drops || {};
 
         try {
             user.logOff();
