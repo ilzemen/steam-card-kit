@@ -875,54 +875,80 @@ const fetchDropsPage = appid => new Promise(resolve => {
         }
     };
 
-    const req = https.get({
-        hostname: 'steamcommunity.com',
-        path: `/profiles/${sid}/gamecards/${appid}/?l=english`,
-        headers: {
-            Cookie: cookie,
-            'Accept-Language': 'en',
-            'User-Agent': 'Mozilla/5.0 (X11; FreeBSD amd64) card_farm/6.9'
-        }
-    }, r => {
-        if (r.statusCode === 429) {
-            r.resume();
-            return end({ limited: true });
-        }
-
-        if (r.statusCode !== 200) {
-            r.resume();
-            return end({ unknown: true });
-        }
-
-        let body = '';
-
-        r.setEncoding('utf8');
-        r.on('data', d => {
-            body += d;
-
-            if (body.length > 3000000) {
-                req.destroy();
-                end({ unknown: true });
+    const get = (pathname, hops) => {
+        const req = https.get({
+            hostname: 'steamcommunity.com',
+            path: pathname,
+            headers: {
+                Cookie: cookie,
+                'Accept-Language': 'en',
+                'User-Agent': 'Mozilla/5.0 (X11; FreeBSD amd64) card_farm/6.9'
             }
-        });
-        r.on('error', () => end({ unknown: true }));
-        r.on('end', () => {
-            if (/No card drops remaining/i.test(body)) {
-                return end({ none: true });
+        }, r => {
+            if (r.statusCode === 429) {
+                r.resume();
+                return end({ limited: true });
             }
 
-            const m = body.match(/(\d+)\s+card drops?\s+remaining/i);
+            if ([301, 302, 303, 307, 308].includes(r.statusCode)) {
+                r.resume();
 
-            end(m ? { left: Number(m[1]) } : { unknown: true });
+                let next = null;
+
+                try {
+                    const u = new URL(r.headers.location || '', 'https://steamcommunity.com');
+
+                    if (u.hostname === 'steamcommunity.com') {
+                        next = u.pathname + u.search;
+                    }
+                } catch {
+                    next = null;
+                }
+
+                if (!next || hops >= 3 || /\/login/i.test(next)) {
+                    return end({ unknown: true });
+                }
+
+                return get(next, hops + 1);
+            }
+
+            if (r.statusCode !== 200) {
+                r.resume();
+                return end({ unknown: true });
+            }
+
+            let body = '';
+
+            r.setEncoding('utf8');
+            r.on('data', d => {
+                body += d;
+
+                if (body.length > 3000000) {
+                    req.destroy();
+                    end({ unknown: true });
+                }
+            });
+            r.on('error', () => end({ unknown: true }));
+            r.on('end', () => {
+                if (/No card drops remaining/i.test(body)) {
+                    return end({ none: true });
+                }
+
+                const m = body.match(/(\d+)\s+card drops?\s+remaining/i);
+
+                end(m ? { left: Number(m[1]) } : { unknown: true });
+            });
         });
-    });
 
-    req.setTimeout(20000, () => {
-        req.destroy();
-        end({ unknown: true });
-    });
+        req.setTimeout(20000, () => {
+            req.destroy();
+            end({ unknown: true });
+        });
 
-    req.on('error', () => end({ unknown: true }));
+        req.on('error', () => end({ unknown: true }));
+    };
+
+    get(`/profiles/${sid}/gamecards/${appid}/?l=english`, 0);
 });
 
 // true — дропы есть, false — дропов нет, null — неизвестно (сеем как раньше).
@@ -970,9 +996,12 @@ const dropsLeft = async id => {
         if (r.left !== undefined) {
             dropsUnknownStreak = 0;
             state.drops[id] = { v: true, t: Date.now() };
+            console.log('Страница карточек: appid ' + id + ' — дропы есть (' + r.left + ').');
 
             return true;
         }
+
+        console.log('Страница карточек: appid ' + id + ' — не распознана.');
 
         if (++dropsUnknownStreak >= 5) {
             dropsUnknownStreak = 0;
