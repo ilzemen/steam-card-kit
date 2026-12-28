@@ -1,7 +1,20 @@
 #!/usr/bin/env node
 'use strict';
 
-// card_farm.js — фарм карточек Steam на headless-сервере. Версия 6.9.1.
+// card_farm.js — фарм карточек Steam на headless-сервере. Версия 6.10.
+//
+// Отличия от 6.9.1:
+//   1. Посев идёт пачкой: до 30 игр одновременно (Steam держит до 32).
+//      Многие аккаунты получают первую карточку только после ~3 часов
+//      игры, поэтому посев 200 минут; новая пачка стартует, только если до
+//      останова осталось не меньше 3 часов.
+//   2. В пачку попадают игры, у которых страница карточек показывает
+//      «N card drops remaining» (игры без дропов сразу помечаются «сухими»).
+//   3. «Сухой» игра становится только если playtime вырос, а страница
+//      карточек после посева уже не показывает дропов.
+//   4. Фарм тоже пачкой: до 30 игр с дропами одновременно, игры из посева
+//      без значка остаются в списке запущенных.
+//   5. Playtime запрашивается одним запросом для всех игр.
 //
 // Отличия от 6.8:
 //   1. Перед посевом игра проверяется через магазин (appdetails, категория 29
@@ -65,9 +78,18 @@ const STOP_HOUR = 6;
 const STOP_MIN = 30;
 const MAX_RUNTIME_MS = 7 * 60 * 60 * 1000;
 
-// Посев: одна игра за раз. 2 часа, проверка значков каждые 15 минут.
-const SEED_PLAY_MS = 120 * 60 * 1000;
+// Посев пачкой: до SEED_BATCH_SIZE игр одновременно, 200 минут (первая
+// карточка на части аккаунтов выпадает после ~3 часов игры), проверка
+// значков каждые 15 минут. Новая пачка стартует, если до останова
+// осталось не меньше SEED_MIN_MS (+5 минут запаса).
+const SEED_PLAY_MS = 200 * 60 * 1000;
+const SEED_MIN_MS = 180 * 60 * 1000;
 const SEED_CHECK_MS = 15 * 60 * 1000;
+const SEED_BATCH_SIZE = 30;
+
+// Фарм пачкой и общий предел списка «играю сейчас».
+const FARM_MAX_GAMES = 30;
+const PLAY_LIST_MAX = 32;
 
 // Минимальный реальный прирост playtime за посев, чтобы считать игру
 // действительно запущенной и помечать её «сухой».
@@ -373,7 +395,8 @@ const ensureLicenseMap = async () => {
     return paidApps;
 };
 
-const getPlaytime = appid => new Promise(resolve => {
+// Playtime всех игр одним запросом: Map(appid -> { total, recent }) или null.
+const getPlaytimes = () => new Promise(resolve => {
     const sid = user.steamID && user.steamID.getSteamID64();
 
     if (!sid) return resolve(null);
@@ -395,14 +418,16 @@ const getPlaytime = appid => new Promise(resolve => {
             try {
                 const games =
                     ((JSON.parse(body).response || {}).games) || [];
-                const g = games.find(x => x.appid === appid);
+                const map = new Map();
 
-                resolve(g
-                    ? {
-                        total: g.playtime_forever,
+                for (const g of games) {
+                    map.set(g.appid, {
+                        total: g.playtime_forever || 0,
                         recent: g.playtime_2weeks || 0
-                    }
-                    : { total: 0, recent: 0 });
+                    });
+                }
+
+                resolve(map);
             } catch {
                 resolve(null);
             }
@@ -1391,27 +1416,47 @@ const sessionMain = async (resolve, myGen) => {
         setTimeout(() => resolve(), 2000);
     }
 
-    const farmOne = async farm => {
+    // Игры из посева без значка, которые остаются в списке «играю сейчас»
+    // при переходе к фазе фарма.
+    let seedCarry = [];
+
+    const sumValues = map => [...map.values()].reduce((x, n) => x + n, 0);
+
+    const farmBatch = async (list, carryIds) => {
         if (stale()) return;
 
-        user.gamesPlayed([farm.appid]);
+        const left = new Map(
+            list.slice(0, FARM_MAX_GAMES).map(f => [f.appid, f.remaining])
+        );
+        const noDrop = new Map([...left.keys()].map(id => [id, 0]));
+        const carry = new Set(
+            (carryIds || []).filter(id => !left.has(id))
+        );
+
+        const playList = () =>
+            [...left.keys(), ...carry].slice(0, PLAY_LIST_MAX);
+
+        user.gamesPlayed(playList());
 
         console.log(
-            `Играю: ${farm.appid} — ${nameOf(names, farm.appid)} ` +
-            `(карточек осталось: ${farm.remaining}).`
+            `Играю одновременно: ${left.size} игр с дропами` +
+            (carry.size ? ` + ${carry.size} из посева` : '') +
+            ` (карточек осталось: ${sumValues(left)}).`
         );
+
+        for (const [id, rem] of left) {
+            console.log(`  ${id} — ${nameOf(names, id)} (карточек: ${rem}).`);
+        }
 
         await sleep(FIRST_POLL_MS);
 
-        let polls = 0;
-
-        while (!outOfTime() && !blocked && !exiting && !stale()) {
-            let mine = null;
+        while (
+            !outOfTime() && !blocked && !exiting && !stale() && left.size
+        ) {
+            let badges;
 
             try {
-                const badges = await getBadges();
-
-                mine = badges.farms.find(f => f.appid === farm.appid) || null;
+                badges = await getBadges();
             } catch (e) {
                 console.error(
                     `Ошибка опроса (${e.message}), повтор через 5 минут.`
@@ -1421,45 +1466,77 @@ const sessionMain = async (resolve, myGen) => {
                 continue;
             }
 
-            const now = mine ? mine.remaining : 0;
-            const got = Math.max(0, farm.remaining - now);
+            const current = new Map(
+                badges.farms.map(f => [f.appid, f.remaining])
+            );
 
-            if (got > 0) {
-                sessionCards += got;
-                polls = 0;
+            let changed = false;
 
-                console.log(
-                    `[${hhmm(new Date())}] Дропнуло карточек: ${got}. ` +
-                    `Всего за сессию: ${sessionCards}.`
-                );
-            } else {
-                polls++;
+            for (const [id, prev] of [...left]) {
+                const now = current.get(id) || 0;
+                const got = Math.max(0, prev - now);
+
+                if (got > 0) {
+                    sessionCards += got;
+                    noDrop.set(id, 0);
+
+                    console.log(
+                        `[${hhmm(new Date())}] ${nameOf(names, id)}: ` +
+                        `дропнуло карточек ${got}. ` +
+                        `Всего за сессию: ${sessionCards}.`
+                    );
+                } else {
+                    noDrop.set(id, (noDrop.get(id) || 0) + 1);
+                }
+
+                if (now <= 0) {
+                    console.log(`Игра докопана: ${nameOf(names, id)}.`);
+
+                    left.delete(id);
+                    noDrop.delete(id);
+                    changed = true;
+                } else if (noDrop.get(id) >= STUCK_POLLS) {
+                    state.stuck[id] = Date.now();
+
+                    console.log(
+                        `Дропов нет ${STUCK_POLLS} опросов подряд — ` +
+                        `${nameOf(names, id)} временно исключена ` +
+                        `на ${Math.round(STUCK_RETRY_MS / 86400000)} дней.`
+                    );
+
+                    left.delete(id);
+                    noDrop.delete(id);
+                    changed = true;
+                } else {
+                    left.set(id, now);
+                }
             }
 
-            if (!mine || now <= 0) {
-                console.log(
-                    `Игра докопана: ${nameOf(names, farm.appid)}.`
-                );
+            // Игры из посева, у которых появились дропы, и новые игры.
+            for (const f of badges.farms) {
+                if (left.size >= FARM_MAX_GAMES) break;
+                if (left.has(f.appid) || isStuck(f.appid)) continue;
 
-                return;
-            }
-
-            if (polls >= STUCK_POLLS) {
-                state.stuck[farm.appid] = Date.now();
-                saveState();
+                left.set(f.appid, f.remaining);
+                noDrop.set(f.appid, 0);
+                carry.delete(f.appid);
+                changed = true;
 
                 console.log(
-                    `Дропов нет ${STUCK_POLLS} опросов подряд — ` +
-                    `${nameOf(names, farm.appid)} временно исключена ` +
-                    `на ${Math.round(STUCK_RETRY_MS / 86400000)} дней.`
+                    `К фарму добавлена: ${f.appid} — ` +
+                    `${nameOf(names, f.appid)} (карточек: ${f.remaining}).`
                 );
-
-                return;
             }
+
+            saveState();
+
+            if (!left.size) return;
+
+            if (changed) user.gamesPlayed(playList());
 
             console.log(
-                `[${hhmm(new Date())}] Осталось карточек: ${now} ` +
-                `(${nameOf(names, farm.appid)}).`
+                `[${hhmm(new Date())}] Осталось карточек: ${sumValues(left)} ` +
+                `(игр: ${left.size}).`
             );
 
             await sleep(POLL_INTERVAL_MS);
@@ -1510,20 +1587,34 @@ const sessionMain = async (resolve, myGen) => {
 
         if (!candidates.length) return 0;
 
-        let seeded = 0;
+        // Сколько времени осталось до останова (с запасом 2 минуты).
+        const budget = () =>
+            Math.min(stopAt, startedAt + MAX_RUNTIME_MS) -
+            Date.now() - 2 * 60 * 1000;
+
+        const tooLate = () => budget() < SEED_MIN_MS + 5 * 60 * 1000;
+
+        const batch = [];
 
         for (const id of candidates) {
             if (outOfTime() || blocked || exiting || stale()) break;
+            if (batch.length >= SEED_BATCH_SIZE) break;
+
+            // Пачка нужна, только если успеем отыграть не меньше 3 часов.
+            if (tooLate()) break;
 
             let cardsFlag = null;
 
             try {
                 cardsFlag = await cardFlag(id);
             } catch (e) {
-                console.warn(`Проверка карточек не сработала (${e.message}) — сею без неё.`);
+                console.warn(
+                    `Проверка карточек не сработала (${e.message}) — ` +
+                    'сею без неё.'
+                );
             }
 
-            // Пропуск только при явном false; true и null (неизвестно) — сеем.
+            // Пропуск только при явном false; true и null — берём.
             if (cardsFlag === false) continue;
 
             const dropsFlag = await dropsLeft(id);
@@ -1540,129 +1631,166 @@ const sessionMain = async (resolve, myGen) => {
                 continue;
             }
 
-            const remainingMs = Math.min(
-                stopAt,
-                startedAt + MAX_RUNTIME_MS
-            ) - Date.now();
-
-            const playMs = Math.min(SEED_PLAY_MS, remainingMs - 2 * 60 * 1000);
-
-            if (playMs < 30 * 60 * 1000) {
-                console.log('До останова меньше 30 минут — посев завершён.');
-
-                seedCapped = true;
-
-                break;
-            }
-
-            let beforePlaytime = null;
-
-            try {
-                beforePlaytime = await getPlaytime(id);
-            } catch { /* не критично */ }
-
-            user.gamesPlayed([id]);
-
-            console.log(
-                `Посев: ${id} — ${nameOf(names, id)} ` +
-                `(${Math.round(playMs / 60000)} мин).`
-            );
-
-            let left = playMs;
-            let dropSeen = false;
-            let completed = false;
-            let checkedOk = false;
-
-            while (left > 0 && !outOfTime() && !blocked && !stale()) {
-                const chunk = Math.min(SEED_CHECK_MS, left);
-
-                await sleep(chunk);
-                left -= chunk;
-
-                if (left <= 0) completed = true;
-
-                if (stale()) break;
-
-                try {
-                    const badges = await getBadges();
-
-                    checkedOk = true;
-
-                    if (badges.farms.length) {
-                        dropSeen = true;
-
-                        console.log(
-                            `Пересчёт значков: игр с дропами ` +
-                            `${badges.farms.length}, осталось карточек ` +
-                            `${badges.totalRemaining} — к фазе фарма.`
-                        );
-
-                        break;
-                    }
-                } catch (e) {
-                    if (/Сессия потеряна/.test(e.message)) throw e;
-
-                    console.error(
-                        `Ошибка пересчёта значков (${e.message}) — ` +
-                        'продолжаю посев.'
-                    );
-                }
-            }
-
-            if (stale()) break;
-
-            let afterPlaytime = null;
-
-            try {
-                afterPlaytime = await getPlaytime(id);
-            } catch { /* не критично */ }
-
-            if (afterPlaytime !== null) {
-                console.log(
-                    `playtime ${id}: ${afterPlaytime.total} мин ` +
-                    `(за 2 недели: ${afterPlaytime.recent}).`
-                );
-            }
-
-            const playedDelta =
-                beforePlaytime !== null && afterPlaytime !== null
-                    ? afterPlaytime.total - beforePlaytime.total
-                    : null;
-
-            state.seeded[id] = Date.now();
-
-            if (completed && !dropSeen && checkedOk) {
-                if (playedDelta === null) {
-                    console.log(
-                        `Посев ${id}: не удалось проверить playtime — ` +
-                        '«сухой» не помечаю, повтор через 3 дня.'
-                    );
-                } else if (playedDelta < MIN_SEED_PLAYTIME_MIN) {
-                    console.log(
-                        `Посев ${id}: playtime вырос всего на ` +
-                        `${playedDelta} мин (нужно ${MIN_SEED_PLAYTIME_MIN}) — ` +
-                        'игра не запустилась, «сухой» не помечаю. ' +
-                        'Повтор через 3 дня.'
-                    );
-                } else {
-                    state.dry[id] = Date.now();
-
-                    console.log(
-                        `Посев ${id} завершён без дропов — помечаю как «сухую» ` +
-                        `на ${Math.round(DRY_RETRY_MS / 86400000)} дней.`
-                    );
-                }
-            }
-
-            seeded += 1;
-            saveState();
-
-            if (dropSeen) return seeded;
+            batch.push(id);
         }
 
         saveState();
 
-        return seeded;
+        if (!batch.length) {
+            if (!outOfTime() && !blocked && !exiting && !stale() && tooLate()) {
+                console.log(
+                    'До останова меньше 3 часов, а игр с дропами в очереди ' +
+                    'не набралось — посев завершён.'
+                );
+
+                seedCapped = true;
+            }
+
+            return 0;
+        }
+
+        const playMs = Math.min(SEED_PLAY_MS, budget());
+
+        if (playMs < SEED_MIN_MS) {
+            console.log('До останова меньше 3 часов — посев завершён.');
+
+            seedCapped = true;
+
+            return 0;
+        }
+
+        const beforeMap = await getPlaytimes();
+
+        user.gamesPlayed(batch.slice(0, PLAY_LIST_MAX));
+
+        console.log(
+            `Посев пачкой: ${batch.length} игр одновременно ` +
+            `(${Math.round(playMs / 60000)} мин):`
+        );
+
+        for (const id of batch) {
+            console.log(`  ${id} — ${nameOf(names, id)}`);
+        }
+
+        let left = playMs;
+        let dropSeen = false;
+        let completed = false;
+        let checkedOk = false;
+
+        while (left > 0 && !outOfTime() && !blocked && !stale()) {
+            const chunk = Math.min(SEED_CHECK_MS, left);
+
+            await sleep(chunk);
+            left -= chunk;
+
+            if (left <= 0) completed = true;
+
+            if (stale()) break;
+
+            try {
+                const badges = await getBadges();
+
+                checkedOk = true;
+
+                if (badges.farms.length) {
+                    dropSeen = true;
+
+                    console.log(
+                        `Пересчёт значков: игр с дропами ` +
+                        `${badges.farms.length}, осталось карточек ` +
+                        `${badges.totalRemaining} — к фазе фарма.`
+                    );
+
+                    break;
+                }
+            } catch (e) {
+                if (/Сессия потеряна/.test(e.message)) throw e;
+
+                console.error(
+                    `Ошибка пересчёта значков (${e.message}) — ` +
+                    'продолжаю посев.'
+                );
+            }
+        }
+
+        if (stale()) return 0;
+
+        for (const id of batch) state.seeded[id] = Date.now();
+
+        if (dropSeen) {
+            // Остальные игры пачки продолжают играть в фазе фарма.
+            seedCarry = batch.slice();
+            saveState();
+
+            return batch.length;
+        }
+
+        if (completed && checkedOk) {
+            // Останавливаем игры, чтобы Steam записал playtime.
+            try {
+                user.gamesPlayed([]);
+            } catch { /* не критично */ }
+
+            await sleep(30 * 1000);
+
+            const afterMap = await getPlaytimes();
+
+            const dryIds = [];
+            const stillIds = [];
+            const notLaunched = [];
+            let unchecked = 0;
+
+            for (const id of batch) {
+                if (stale() || blocked) break;
+
+                if (!beforeMap || !afterMap) {
+                    unchecked++;
+                    continue;
+                }
+
+                const b = beforeMap.get(id) || { total: 0 };
+                const a = afterMap.get(id) || { total: 0 };
+                const delta = a.total - b.total;
+
+                if (delta < MIN_SEED_PLAYTIME_MIN) {
+                    notLaunched.push(id);
+                    continue;
+                }
+
+                // Свежая проверка страницы: если дропы ещё есть, игра
+                // не «сухая» — первая карточка просто не выпала.
+                delete state.drops[id];
+
+                const still = await dropsLeft(id);
+
+                if (still === true) {
+                    stillIds.push(id);
+                    continue;
+                }
+
+                state.dry[id] = Date.now();
+                dryIds.push(id);
+            }
+
+            console.log(
+                `Посев пачки без дропов: «сухих» ${dryIds.length}, ` +
+                `страница ещё показывает дропы ${stillIds.length} ` +
+                `(повтор через 3 дня), не запустились ` +
+                `${notLaunched.length}, playtime не проверен ${unchecked}.`
+            );
+
+            if (stillIds.length) {
+                console.log(`  дропы остались у: ${stillIds.join(', ')}.`);
+            }
+
+            if (notLaunched.length) {
+                console.log(`  не запустились: ${notLaunched.join(', ')}.`);
+            }
+        }
+
+        saveState();
+
+        return batch.length;
     };
 
     while (
@@ -1677,7 +1805,11 @@ const sessionMain = async (resolve, myGen) => {
         );
 
         if (farms.length) {
-            await farmOne(farms[0]);
+            const carry = seedCarry;
+
+            seedCarry = [];
+
+            await farmBatch(farms, carry);
             continue;
         }
 
