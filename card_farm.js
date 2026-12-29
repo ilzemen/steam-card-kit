@@ -1,7 +1,17 @@
 #!/usr/bin/env node
 'use strict';
 
-// card_farm.js — фарм карточек Steam на headless-сервере. Версия 6.10.
+// card_farm.js — фарм карточек Steam на headless-сервере. Версия 6.11.
+//
+// Отличия от 6.10:
+//   1. Пачка играет не фиксированные 200 минут, а до первого дропа или до
+//      останова сессии: на ограниченных аккаунтах карточка выпадает не
+//      раньше ~3 часов игры, и часто уже после них.
+//   2. «Тёплые» игры (≥3 часов playtime или уже сидевшие в пачке, когда
+//      страница карточек ещё показывала дропы) идут первыми и могут
+//      стартовать, даже если до останова меньше 3 часов.
+//   3. После SEED_MAX_TRIES ночей без дропа при дропах на странице игра
+//      считается «сухой» на 90 дней.
 //
 // Отличия от 6.9.1:
 //   1. Посев идёт пачкой: до 30 игр одновременно (Steam держит до 32).
@@ -78,14 +88,19 @@ const STOP_HOUR = 6;
 const STOP_MIN = 30;
 const MAX_RUNTIME_MS = 7 * 60 * 60 * 1000;
 
-// Посев пачкой: до SEED_BATCH_SIZE игр одновременно, 200 минут (первая
-// карточка на части аккаунтов выпадает после ~3 часов игры), проверка
-// значков каждые 15 минут. Новая пачка стартует, если до останова
-// осталось не меньше SEED_MIN_MS (+5 минут запаса).
-const SEED_PLAY_MS = 200 * 60 * 1000;
+// Посев пачкой: до SEED_BATCH_SIZE игр одновременно. Многие аккаунты
+// получают первую карточку только после ~3 часов игры по каждой игре, а
+// иногда и позже, поэтому пачка играет до первого дропа или до останова.
+// «Тёплые» игры идут первыми и могут стартовать при остатке от WARM_MIN_MS;
+// «холодным» нужно не меньше SEED_MIN_MS (+5 минут запаса).
 const SEED_MIN_MS = 180 * 60 * 1000;
+const WARM_MIN_MS = 30 * 60 * 1000;
 const SEED_CHECK_MS = 15 * 60 * 1000;
 const SEED_BATCH_SIZE = 30;
+
+// Сколько ночей подряд игра может отыграть пачкой при дропах на странице и
+// не дать карточку, прежде чем стать «сухой».
+const SEED_MAX_TRIES = 4;
 
 // Фарм пачкой и общий предел списка «играю сейчас».
 const FARM_MAX_GAMES = 30;
@@ -162,6 +177,8 @@ state.f2p = state.f2p || {};
 state.f2pChecked = state.f2pChecked || {};
 state.cards = state.cards || {};
 state.drops = state.drops || {};
+state.warm = state.warm || {};
+state.tries = state.tries || {};
 
 const saveState = () => writeJSON(STATE_FILE, state);
 
@@ -1552,6 +1569,15 @@ const sessionMain = async (resolve, myGen) => {
             return 0;
         }
 
+        const ptMap = await getPlaytimes();
+
+        // «Тёплая» игра: уже ≥3 часов playtime или уже сидела в пачке,
+        // когда страница карточек показывала дропы.
+        const isWarm = id =>
+            !!state.warm[id] ||
+            (!!ptMap &&
+                (ptMap.get(id) || { total: 0 }).total >= SEED_MIN_MS / 60000);
+
         const candidates = [...cardSet]
             .filter(id =>
                 owned.has(id) &&
@@ -1561,8 +1587,14 @@ const sessionMain = async (resolve, myGen) => {
                 !isDry(id) &&
                 !(state.cards[id] && state.cards[id].v === false &&
                   Date.now() - state.cards[id].t < CARDS_FALSE_TTL_MS) &&
-                (!state.seeded[id] || now - state.seeded[id] > SEED_RETRY_MS))
+                (!state.seeded[id] || now - state.seeded[id] > SEED_RETRY_MS ||
+                 isWarm(id)))
             .sort((a, b) => {
+                const wa = isWarm(a) ? 1 : 0;
+                const wb = isWarm(b) ? 1 : 0;
+
+                if (wa !== wb) return wb - wa;
+
                 const sa = state.seeded[a] || 0;
                 const sb = state.seeded[b] || 0;
 
@@ -1582,7 +1614,8 @@ const sessionMain = async (resolve, myGen) => {
 
         console.log(
             `Карточных игр без значка (платные, не сухие, не отсеянные): ` +
-            `${noBadge}, кандидатов на посев сейчас: ${candidates.length}.`
+            `${noBadge}, кандидатов на посев сейчас: ${candidates.length} ` +
+            `(тёплых: ${candidates.filter(isWarm).length}).`
         );
 
         if (!candidates.length) return 0;
@@ -1592,7 +1625,7 @@ const sessionMain = async (resolve, myGen) => {
             Math.min(stopAt, startedAt + MAX_RUNTIME_MS) -
             Date.now() - 2 * 60 * 1000;
 
-        const tooLate = () => budget() < SEED_MIN_MS + 5 * 60 * 1000;
+        const coldTooLate = () => budget() < SEED_MIN_MS + 5 * 60 * 1000;
 
         const batch = [];
 
@@ -1600,8 +1633,8 @@ const sessionMain = async (resolve, myGen) => {
             if (outOfTime() || blocked || exiting || stale()) break;
             if (batch.length >= SEED_BATCH_SIZE) break;
 
-            // Пачка нужна, только если успеем отыграть не меньше 3 часов.
-            if (tooLate()) break;
+            // Тёплым хватает 30 минут, холодным нужно ≥3 часов до останова.
+            if (isWarm(id) ? budget() < WARM_MIN_MS : coldTooLate()) break;
 
             let cardsFlag = null;
 
@@ -1637,9 +1670,10 @@ const sessionMain = async (resolve, myGen) => {
         saveState();
 
         if (!batch.length) {
-            if (!outOfTime() && !blocked && !exiting && !stale() && tooLate()) {
+            if (!outOfTime() && !blocked && !exiting && !stale() &&
+                coldTooLate()) {
                 console.log(
-                    'До останова меньше 3 часов, а игр с дропами в очереди ' +
+                    'До останова меньше 3 часов, а «тёплых» игр с дропами ' +
                     'не набралось — посев завершён.'
                 );
 
@@ -1649,10 +1683,12 @@ const sessionMain = async (resolve, myGen) => {
             return 0;
         }
 
-        const playMs = Math.min(SEED_PLAY_MS, budget());
+        const warmCount = batch.filter(isWarm).length;
+        const needMs = warmCount ? WARM_MIN_MS : SEED_MIN_MS;
+        const playMs = budget();
 
-        if (playMs < SEED_MIN_MS) {
-            console.log('До останова меньше 3 часов — посев завершён.');
+        if (playMs < needMs) {
+            console.log('До останова слишком мало времени — посев завершён.');
 
             seedCapped = true;
 
@@ -1665,11 +1701,15 @@ const sessionMain = async (resolve, myGen) => {
 
         console.log(
             `Посев пачкой: ${batch.length} игр одновременно ` +
-            `(${Math.round(playMs / 60000)} мин):`
+            `(тёплых: ${warmCount}), играем до первого дропа или останова ` +
+            `(до ${Math.round(playMs / 60000)} мин):`
         );
 
         for (const id of batch) {
-            console.log(`  ${id} — ${nameOf(names, id)}`);
+            console.log(
+                `  ${id} — ${nameOf(names, id)}` +
+                (isWarm(id) ? ' (тёплая)' : '')
+            );
         }
 
         let left = playMs;
@@ -1737,6 +1777,7 @@ const sessionMain = async (resolve, myGen) => {
 
             const dryIds = [];
             const stillIds = [];
+            const triedOut = [];
             const notLaunched = [];
             let unchecked = 0;
 
@@ -1765,6 +1806,14 @@ const sessionMain = async (resolve, myGen) => {
 
                 if (still === true) {
                     stillIds.push(id);
+                    state.warm[id] = Date.now();
+                    state.tries[id] = (state.tries[id] || 0) + 1;
+
+                    if (state.tries[id] >= SEED_MAX_TRIES) {
+                        state.dry[id] = Date.now();
+                        triedOut.push(id);
+                    }
+
                     continue;
                 }
 
@@ -1775,8 +1824,9 @@ const sessionMain = async (resolve, myGen) => {
             console.log(
                 `Посев пачки без дропов: «сухих» ${dryIds.length}, ` +
                 `страница ещё показывает дропы ${stillIds.length} ` +
-                `(повтор через 3 дня), не запустились ` +
-                `${notLaunched.length}, playtime не проверен ${unchecked}.`
+                `(завтра идут первыми), исчерпали ${SEED_MAX_TRIES} попыток ` +
+                `${triedOut.length}, не запустились ${notLaunched.length}, ` +
+                `playtime не проверен ${unchecked}.`
             );
 
             if (stillIds.length) {
@@ -1882,6 +1932,8 @@ const main = async () => {
         state.f2pChecked = fresh.f2pChecked || {};
         state.cards = fresh.cards || {};
         state.drops = fresh.drops || {};
+        state.warm = fresh.warm || {};
+        state.tries = fresh.tries || {};
 
         try {
             user.logOff();
