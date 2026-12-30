@@ -1,7 +1,18 @@
 #!/usr/bin/env node
 'use strict';
 
-// card_farm.js — фарм карточек Steam на headless-сервере. Версия 6.11.
+// card_farm.js — фарм карточек Steam на headless-сервере. Версия 6.12.
+//
+// Отличия от 6.11:
+//   1. Выпавшие карточки считаются по странице карточек игры («N card
+//      drops remaining»): Web API GetBadges не отдаёт число оставшихся
+//      дропов, поэтому раньше скрипт не видел ни одного дропа. Страница
+//      опрашивается каждые ~15 минут, выпадения идут в «карточек дропнуло».
+//   2. Игра, у которой дропов не осталось, сразу выходит из пачки и
+//      помечается «сухой» (карточки по ней получены).
+//   3. Длительность пачки считается по часам (опрос страниц не удлиняет её).
+//   4. Попытка «без дропов» засчитывается, только если вся пачка за ночь не
+//      дала ни одной карточки (SEED_MAX_TRIES ночей — и игра «сухая»).
 //
 // Отличия от 6.10:
 //   1. Пачка играет не фиксированные 200 минут, а до первого дропа или до
@@ -98,9 +109,9 @@ const WARM_MIN_MS = 30 * 60 * 1000;
 const SEED_CHECK_MS = 15 * 60 * 1000;
 const SEED_BATCH_SIZE = 30;
 
-// Сколько ночей подряд игра может отыграть пачкой при дропах на странице и
-// не дать карточку, прежде чем стать «сухой».
-const SEED_MAX_TRIES = 4;
+// Сколько ночей подряд вся пачка может отыграть без единой карточки
+// (при дропах на страницах), прежде чем её игры станут «сухими».
+const SEED_MAX_TRIES = 6;
 
 // Фарм пачкой и общий предел списка «играю сейчас».
 const FARM_MAX_GAMES = 30;
@@ -1037,7 +1048,7 @@ const dropsLeft = async id => {
 
         if (r.left !== undefined) {
             dropsUnknownStreak = 0;
-            state.drops[id] = { v: true, t: Date.now() };
+            state.drops[id] = { v: true, t: Date.now(), n: r.left };
             console.log('Страница карточек: appid ' + id + ' — дропы есть (' + r.left + ').');
 
             return true;
@@ -1054,6 +1065,48 @@ const dropsLeft = async id => {
         return null;
     } catch (e) {
         console.warn(`Проверка страницы карточек дала сбой (${e.message}).`);
+
+        return null;
+    }
+};
+
+// Свежее число оставшихся дропов по странице (без кэша):
+// число, 0 (дропов нет) или null (неизвестно).
+const dropsNow = async id => {
+    try {
+        if (Date.now() < dropsOffUntil) return null;
+        if (!(await ensureWebCookies())) return null;
+
+        const wait = lastDropsAt + DROPS_GAP_MS - Date.now();
+
+        if (wait > 0) await sleep(wait);
+
+        lastDropsAt = Date.now();
+
+        const r = await fetchDropsPage(id);
+
+        if (r.limited) {
+            dropsOffUntil = Date.now() + 30 * 60 * 1000;
+            console.log('Страница карточек: 429 — опрос отключён на 30 минут.');
+
+            return null;
+        }
+
+        if (r.none) {
+            state.drops[id] = { v: false, t: Date.now(), n: 0 };
+
+            return 0;
+        }
+
+        if (r.left !== undefined) {
+            state.drops[id] = { v: true, t: Date.now(), n: r.left };
+
+            return r.left;
+        }
+
+        return null;
+    } catch (e) {
+        console.warn(`Опрос страницы карточек дал сбой (${e.message}).`);
 
         return null;
     }
@@ -1701,7 +1754,7 @@ const sessionMain = async (resolve, myGen) => {
 
         console.log(
             `Посев пачкой: ${batch.length} игр одновременно ` +
-            `(тёплых: ${warmCount}), играем до первого дропа или останова ` +
+            `(тёплых: ${warmCount}), играем до останова ` +
             `(до ${Math.round(playMs / 60000)} мин):`
         );
 
@@ -1712,25 +1765,78 @@ const sessionMain = async (resolve, myGen) => {
             );
         }
 
-        let left = playMs;
+        const playStart = Date.now();
+        const endAt = playStart + playMs;
+        const active = new Set(batch);
+        const lastCount = new Map(batch.map(id => [
+            id,
+            state.drops[id] && Number.isFinite(state.drops[id].n)
+                ? state.drops[id].n
+                : null
+        ]));
+        const nightDrops = new Map(batch.map(id => [id, 0]));
+
+        let nightTotal = 0;
         let dropSeen = false;
-        let completed = false;
         let checkedOk = false;
 
-        while (left > 0 && !outOfTime() && !blocked && !stale()) {
-            const chunk = Math.min(SEED_CHECK_MS, left);
+        const pollPages = async () => {
+            let changed = false;
 
-            await sleep(chunk);
-            left -= chunk;
+            for (const id of [...active]) {
+                if (blocked || stale()) break;
 
-            if (left <= 0) completed = true;
+                const n = await dropsNow(id);
+
+                if (n === null) continue;
+
+                checkedOk = true;
+
+                const prev = lastCount.get(id);
+
+                if (prev !== null && prev !== undefined && n < prev) {
+                    const got = prev - n;
+
+                    nightDrops.set(id, nightDrops.get(id) + got);
+                    nightTotal += got;
+                    sessionCards += got;
+
+                    console.log(
+                        `[${hhmm(new Date())}] ${nameOf(names, id)}: ` +
+                        `дропнуло карточек ${got} (дропов осталось: ${n}). ` +
+                        `Всего за сессию: ${sessionCards}.`
+                    );
+                }
+
+                lastCount.set(id, n);
+
+                if (n === 0) {
+                    state.dry[id] = Date.now();
+                    active.delete(id);
+                    changed = true;
+
+                    console.log(`Игра докопана: ${nameOf(names, id)}.`);
+                }
+            }
+
+            if (changed && active.size && !stale()) {
+                user.gamesPlayed([...active].slice(0, PLAY_LIST_MAX));
+            }
+
+            saveState();
+        };
+
+        while (
+            Date.now() < endAt && !outOfTime() && !blocked && !stale() &&
+            active.size
+        ) {
+            await sleep(Math.min(SEED_CHECK_MS, Math.max(1000, endAt - Date.now())));
 
             if (stale()) break;
 
+            // Если Web API значков всё же отдаёт дропы — идём в фазу фарма.
             try {
                 const badges = await getBadges();
-
-                checkedOk = true;
 
                 if (badges.farms.length) {
                     dropSeen = true;
@@ -1751,6 +1857,8 @@ const sessionMain = async (resolve, myGen) => {
                     'продолжаю посев.'
                 );
             }
+
+            await pollPages();
         }
 
         if (stale()) return 0;
@@ -1759,13 +1867,15 @@ const sessionMain = async (resolve, myGen) => {
 
         if (dropSeen) {
             // Остальные игры пачки продолжают играть в фазе фарма.
-            seedCarry = batch.slice();
+            seedCarry = [...active];
             saveState();
 
             return batch.length;
         }
 
-        if (completed && checkedOk) {
+        const playedMs = Date.now() - playStart;
+
+        if (checkedOk && playedMs >= 60 * 60 * 1000) {
             // Останавливаем игры, чтобы Steam записал playtime.
             try {
                 user.gamesPlayed([]);
@@ -1775,63 +1885,50 @@ const sessionMain = async (resolve, myGen) => {
 
             const afterMap = await getPlaytimes();
 
-            const dryIds = [];
-            const stillIds = [];
+            const gotIds = [];
+            const waitIds = [];
             const triedOut = [];
             const notLaunched = [];
-            let unchecked = 0;
 
             for (const id of batch) {
-                if (stale() || blocked) break;
+                if (!active.has(id)) continue;
 
-                if (!beforeMap || !afterMap) {
-                    unchecked++;
-                    continue;
+                if (beforeMap && afterMap) {
+                    const b = beforeMap.get(id) || { total: 0 };
+                    const a = afterMap.get(id) || { total: 0 };
+
+                    if (a.total - b.total < MIN_SEED_PLAYTIME_MIN) {
+                        notLaunched.push(id);
+                        continue;
+                    }
                 }
 
-                const b = beforeMap.get(id) || { total: 0 };
-                const a = afterMap.get(id) || { total: 0 };
-                const delta = a.total - b.total;
+                state.warm[id] = Date.now();
 
-                if (delta < MIN_SEED_PLAYTIME_MIN) {
-                    notLaunched.push(id);
-                    continue;
-                }
-
-                // Свежая проверка страницы: если дропы ещё есть, игра
-                // не «сухая» — первая карточка просто не выпала.
-                delete state.drops[id];
-
-                const still = await dropsLeft(id);
-
-                if (still === true) {
-                    stillIds.push(id);
-                    state.warm[id] = Date.now();
+                if (nightDrops.get(id) > 0) {
+                    state.tries[id] = 0;
+                    gotIds.push(id);
+                } else if (nightTotal === 0 && playedMs >= 4 * 60 * 60 * 1000) {
                     state.tries[id] = (state.tries[id] || 0) + 1;
 
                     if (state.tries[id] >= SEED_MAX_TRIES) {
                         state.dry[id] = Date.now();
                         triedOut.push(id);
+                    } else {
+                        waitIds.push(id);
                     }
-
-                    continue;
+                } else {
+                    waitIds.push(id);
                 }
-
-                state.dry[id] = Date.now();
-                dryIds.push(id);
             }
 
             console.log(
-                `Посев пачки без дропов: «сухих» ${dryIds.length}, ` +
-                `страница ещё показывает дропы ${stillIds.length} ` +
-                `(завтра идут первыми), исчерпали ${SEED_MAX_TRIES} попыток ` +
-                `${triedOut.length}, не запустились ${notLaunched.length}, ` +
-                `playtime не проверен ${unchecked}.`
+                `Итог пачки: карточек за ночь ${nightTotal}, ` +
+                `игр с дропами ${gotIds.length}, без дропов ${waitIds.length}, ` +
+                `докопано ${batch.length - active.size}, ` +
+                `исчерпали ${SEED_MAX_TRIES} попыток ${triedOut.length}, ` +
+                `не запустились ${notLaunched.length}.`
             );
-
-            if (stillIds.length) {
-                console.log(`  дропы остались у: ${stillIds.join(', ')}.`);
-            }
 
             if (notLaunched.length) {
                 console.log(`  не запустились: ${notLaunched.join(', ')}.`);
