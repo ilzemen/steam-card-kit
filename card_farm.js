@@ -1,7 +1,19 @@
 #!/usr/bin/env node
 'use strict';
 
-// card_farm.js — фарм карточек Steam на headless-сервере. Версия 6.12.
+// card_farm.js — фарм карточек Steam на headless-сервере. Версия 6.12.2.
+//
+// Отличия от 6.12.1:
+//   1. После останова игр страницы карточек опрашиваются ещё раз: во время
+//      игры число «card drops remaining» обновляется с задержкой (ночь с
+//      +6 карточками в инвентаре показывала «0»), а после остановки оно
+//      верное. Выпавшие карточки считаются по этому финальному опросу.
+//
+// Отличия от 6.12:
+//   1. После каждого опроса страниц карточек в лог пишется сводка:
+//      сколько игр ответило и сколько дропов осталось в сумме.
+//   2. Если страница 3 раза подряд не распознана (например, истекла
+//      веб-сессия), веб-сессия запрашивается заново.
 //
 // Отличия от 6.11:
 //   1. Выпавшие карточки считаются по странице карточек игры («N card
@@ -893,6 +905,7 @@ let webCookies = null;
 let dropsOffUntil = 0;
 let dropsUnknownStreak = 0;
 let lastDropsAt = 0;
+let dropsUnknownNowStreak = 0;
 
 const ensureWebCookies = async () => {
     if (webCookies) return true;
@@ -1093,15 +1106,27 @@ const dropsNow = async id => {
         }
 
         if (r.none) {
+            dropsUnknownNowStreak = 0;
             state.drops[id] = { v: false, t: Date.now(), n: 0 };
 
             return 0;
         }
 
         if (r.left !== undefined) {
+            dropsUnknownNowStreak = 0;
             state.drops[id] = { v: true, t: Date.now(), n: r.left };
 
             return r.left;
+        }
+
+        if (++dropsUnknownNowStreak >= 3) {
+            dropsUnknownNowStreak = 0;
+            webCookies = null;
+
+            console.log(
+                'Страница карточек не распознана 3 раза подряд — ' +
+                'обновляю веб-сессию.'
+            );
         }
 
         return null;
@@ -1780,17 +1805,24 @@ const sessionMain = async (resolve, myGen) => {
         let dropSeen = false;
         let checkedOk = false;
 
-        const pollPages = async () => {
+        const pollPages = async isFinal => {
             let changed = false;
+            let polled = 0;
+            let answered = 0;
+            let remainingSum = 0;
 
             for (const id of [...active]) {
                 if (blocked || stale()) break;
+
+                polled++;
 
                 const n = await dropsNow(id);
 
                 if (n === null) continue;
 
                 checkedOk = true;
+                answered++;
+                remainingSum += n;
 
                 const prev = lastCount.get(id);
 
@@ -1819,9 +1851,14 @@ const sessionMain = async (resolve, myGen) => {
                 }
             }
 
-            if (changed && active.size && !stale()) {
+            if (!isFinal && changed && active.size && !stale()) {
                 user.gamesPlayed([...active].slice(0, PLAY_LIST_MAX));
             }
+
+            console.log(
+                `[${hhmm(new Date())}] Опрос страниц: ответили ${answered} ` +
+                `из ${polled}, дропов осталось ${remainingSum}.`
+            );
 
             saveState();
         };
@@ -1882,6 +1919,9 @@ const sessionMain = async (resolve, myGen) => {
             } catch { /* не критично */ }
 
             await sleep(30 * 1000);
+
+            // Финальный опрос после остановки: в игре счётчик отстаёт.
+            await pollPages(true);
 
             const afterMap = await getPlaytimes();
 
