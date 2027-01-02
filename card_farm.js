@@ -1,7 +1,15 @@
 #!/usr/bin/env node
 'use strict';
 
-// card_farm.js — фарм карточек Steam на headless-сервере. Версия 6.12.2.
+// card_farm.js — фарм карточек Steam на headless-сервере. Версия 6.13.
+//
+// Отличия от 6.12.2:
+//   1. Ночь делится на циклы по ~2,5 часа: игры запускаются, по окончании
+//      цикла останавливаются, страницы карточек опрашиваются (пока игры
+//      запущены, счётчики не обновляются), затем те же игры идут дальше.
+//      Эффект остановок на скорость выпадения не гарантирован.
+//   2. Промежуточные опросы страниц внутри цикла убраны: они ничего не
+//      показывали и только отнимали время у игры.
 //
 // Отличия от 6.12.1:
 //   1. После останова игр страницы карточек опрашиваются ещё раз: во время
@@ -124,6 +132,11 @@ const SEED_BATCH_SIZE = 30;
 // Сколько ночей подряд вся пачка может отыграть без единой карточки
 // (при дропах на страницах), прежде чем её игры станут «сухими».
 const SEED_MAX_TRIES = 6;
+
+// Циклы посева: играем CYCLE_PLAY_MS, останавливаемся, опрашиваем страницы,
+// запускаем снова. Новый цикл — если до останова осталось ≥ CYCLE_MIN_MS.
+const CYCLE_PLAY_MS = 150 * 60 * 1000;
+const CYCLE_MIN_MS = 30 * 60 * 1000;
 
 // Фарм пачкой и общий предел списка «играю сейчас».
 const FARM_MAX_GAMES = 30;
@@ -1774,8 +1787,7 @@ const sessionMain = async (resolve, myGen) => {
         }
 
         const beforeMap = await getPlaytimes();
-
-        user.gamesPlayed(batch.slice(0, PLAY_LIST_MAX));
+        const playStartMs = Date.now();
 
         console.log(
             `Посев пачкой: ${batch.length} игр одновременно ` +
@@ -1790,8 +1802,6 @@ const sessionMain = async (resolve, myGen) => {
             );
         }
 
-        const playStart = Date.now();
-        const endAt = playStart + playMs;
         const active = new Set(batch);
         const lastCount = new Map(batch.map(id => [
             id,
@@ -1863,42 +1873,78 @@ const sessionMain = async (resolve, myGen) => {
             saveState();
         };
 
+        const stopGames = async () => {
+            try {
+                user.gamesPlayed([]);
+            } catch { /* не критично */ }
+
+            // Даём Steam время обновить счётчики после остановки.
+            await sleep(30 * 1000);
+        };
+
+        let cycle = 0;
+
         while (
-            Date.now() < endAt && !outOfTime() && !blocked && !stale() &&
-            active.size
+            !outOfTime() && !blocked && !stale() && active.size &&
+            budget() >= CYCLE_MIN_MS
         ) {
-            await sleep(Math.min(SEED_CHECK_MS, Math.max(1000, endAt - Date.now())));
+            cycle += 1;
+
+            const available = budget();
+            const cycleMs = available < CYCLE_PLAY_MS + CYCLE_MIN_MS
+                ? available : CYCLE_PLAY_MS;
+            const endAt = Date.now() + cycleMs;
+
+            user.gamesPlayed([...active].slice(0, PLAY_LIST_MAX));
+
+            console.log(
+                `Цикл ${cycle}: играю ${active.size} игр ` +
+                `(${Math.round(cycleMs / 60000)} мин).`
+            );
+
+            while (
+                Date.now() < endAt && !outOfTime() && !blocked && !stale()
+            ) {
+                await sleep(Math.min(5 * 60 * 1000,
+                    Math.max(1000, endAt - Date.now())));
+
+                if (blocked || stale()) break;
+
+                // Фаза фарма, если Web API вдруг отдаёт дропы.
+                try {
+                    const badges = await getBadges();
+
+                    if (badges.farms.length) {
+                        dropSeen = true;
+
+                        console.log(
+                            `Пересчёт значков: игр с дропами ` +
+                            `${badges.farms.length}, осталось карточек ` +
+                            `${badges.totalRemaining} — к фазе фарма.`
+                        );
+
+                        break;
+                    }
+                } catch (e) {
+                    if (/Сессия потеряна/.test(e.message)) throw e;
+                }
+            }
+
+            if (dropSeen || stale()) break;
+
+            await stopGames();
 
             if (stale()) break;
 
-            // Если Web API значков всё же отдаёт дропы — идём в фазу фарма.
-            try {
-                const badges = await getBadges();
+            await pollPages(true);
 
-                if (badges.farms.length) {
-                    dropSeen = true;
-
-                    console.log(
-                        `Пересчёт значков: игр с дропами ` +
-                        `${badges.farms.length}, осталось карточек ` +
-                        `${badges.totalRemaining} — к фазе фарма.`
-                    );
-
-                    break;
-                }
-            } catch (e) {
-                if (/Сессия потеряна/.test(e.message)) throw e;
-
-                console.error(
-                    `Ошибка пересчёта значков (${e.message}) — ` +
-                    'продолжаю посев.'
-                );
-            }
-
-            await pollPages();
+            console.log(
+                `Цикл ${cycle} завершён: карточек за ночь ${nightTotal}, ` +
+                `игр осталось ${active.size}.`
+            );
         }
 
-        if (stale()) return 0;
+        if (budget() < CYCLE_MIN_MS) seedCapped = true;
 
         for (const id of batch) state.seeded[id] = Date.now();
 
@@ -1910,19 +1956,9 @@ const sessionMain = async (resolve, myGen) => {
             return batch.length;
         }
 
-        const playedMs = Date.now() - playStart;
+        const playedMs = Date.now() - playStartMs;
 
         if (checkedOk && playedMs >= 60 * 60 * 1000) {
-            // Останавливаем игры, чтобы Steam записал playtime.
-            try {
-                user.gamesPlayed([]);
-            } catch { /* не критично */ }
-
-            await sleep(30 * 1000);
-
-            // Финальный опрос после остановки: в игре счётчик отстаёт.
-            await pollPages(true);
-
             const afterMap = await getPlaytimes();
 
             const gotIds = [];
